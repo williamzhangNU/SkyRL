@@ -126,7 +126,7 @@ def _sync_non_persistent_buffers(model: torch.nn.Module, loaded_sd: dict):
             else:
                 src = torch.empty(buf.shape, dtype=buf.dtype, device="cuda")
             dist.broadcast(src, src=0)
-            module._buffers[key] = src.cpu()
+            module._buffers[key] = src
 
 
 def fsdp2_load_full_state_dict(model: torch.nn.Module, full_sd: dict, cpu_offload=None):
