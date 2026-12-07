@@ -41,6 +41,8 @@ from skyrl.backends.skyrl_train.distributed.ulysses import (
 from skyrl.backends.skyrl_train.training_batch import (
     TrainingInputBatch,
     TrainingOutputBatch,
+    left_pad_columns,
+    trim_microbatch_padding,
 )
 from skyrl.backends.skyrl_train.utils.io import io
 from skyrl.backends.skyrl_train.utils.ppo_utils import (
@@ -1098,7 +1100,7 @@ class PolicyWorkerBase(Worker):
         loss_fn_output_batches = []  # per-microbatch; restored to input order below
 
         for microbatch in microbatch_iterator:
-            experience = BaseBatchIterator.batch_to_experience(microbatch)
+            experience = BaseBatchIterator.batch_to_experience(self._trimmed(microbatch))
             microbatch_weight = len(microbatch) / len(data)
             metrics = self._forward_backward_micro(
                 experience,
@@ -1301,7 +1303,7 @@ class PolicyWorkerBase(Worker):
 
             status = {
                 "loss": unscaled_loss.item(),
-                "response_length": num_actions,
+                "response_length": (experience.metadata or {}).get("untrimmed_response_length", num_actions),
                 "lr": self.scheduler.get_last_lr()[0],
                 "loss_fn_outputs": loss_fn_outputs,
             }
@@ -1367,7 +1369,7 @@ class PolicyWorkerBase(Worker):
                 "final_loss": unscaled_loss.item(),
                 "policy_loss": policy_loss.item(),
                 "policy_entropy": entropy.item(),
-                "response_length": num_actions,
+                "response_length": (experience.metadata or {}).get("untrimmed_response_length", num_actions),
                 "policy_lr": self.scheduler.get_last_lr()[0],
                 "loss_fn_outputs": loss_fn_outputs,
             }
@@ -1434,7 +1436,11 @@ class PolicyWorkerBase(Worker):
                 micro_batch_size=self.cfg.micro_forward_batch_size_per_gpu,
                 max_tokens_per_microbatch=self.cfg.max_tokens_per_microbatch,
             )
-            outputs = [self._forward_micro_batch(micro_batch) for micro_batch in microbatch_iterator]
+            width = data.metadata["response_length"]
+            outputs = [
+                left_pad_columns(self._forward_micro_batch(self._trimmed(micro_batch)), width)
+                for micro_batch in microbatch_iterator
+            ]
             output = microbatch_iterator.reorder_and_combine_batches(outputs)
             if output.device is not None and output.device != torch.device("cpu"):
                 output = output.to("cpu")
@@ -1463,6 +1469,10 @@ class PolicyWorkerBase(Worker):
         result = all_reduce_metrics(result, self.strategy, group=dp_group, sum_loss_metrics=True)
 
         return WorkerOutput(loss_fn_outputs=all_loss_fn_outputs, metrics=result)
+
+    def _trimmed(self, micro_batch: TrainingInputBatch) -> TrainingInputBatch:
+        """The micro-batch without the padding columns all its rows share (``trainer.trim_microbatch_padding``)."""
+        return trim_microbatch_padding(micro_batch) if self.cfg.trim_microbatch_padding else micro_batch
 
     def _forward_micro_with_loss(
         self,

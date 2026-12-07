@@ -298,6 +298,8 @@ class SFTConfig(BaseConfig):
 
     # ---- Packing ----
     remove_microbatch_padding: bool = True  # Pack multiple sequences per microbatch (requires flash_attn)
+    trim_microbatch_padding: bool = False
+    """Trim each micro-batch to its own longest row (FSDP). Maps to ``trainer.trim_microbatch_padding``."""
     use_sequence_packing: bool = False
     """Enable controller-level FFD bin-packing across the global mini-batch.
     Requires ``remove_microbatch_padding=True`` and the Megatron backend. When
@@ -702,6 +704,7 @@ def build_skyrl_config_for_sft(sft_cfg: SFTConfig) -> SkyRLTrainConfig:
     # to simplify user configuration
     cfg.trainer.micro_forward_batch_size_per_gpu = sft_cfg.micro_train_batch_size_per_gpu
     cfg.trainer.remove_microbatch_padding = sft_cfg.remove_microbatch_padding
+    cfg.trainer.trim_microbatch_padding = sft_cfg.trim_microbatch_padding
     # When sequence packing is on, each row in the dispatched batch is one bin
     # and one worker micro-batch, so the worker-side
     # ``micro_train_batch_size_per_gpu`` is 1 (the bin token budget is carried

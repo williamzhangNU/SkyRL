@@ -1830,6 +1830,20 @@ class TrainerConfig(BaseConfig):
     Every rank still gets the same number of samples, and the ranks get similar numbers of tokens.
     Each rank forms its micro-batches as before, so this option does not depend on
     ``max_tokens_per_microbatch``. Outputs keep the batch order."""
+    trim_microbatch_padding: bool = False
+    """Trim each policy micro-batch to its own longest row (FSDP).
+
+    A batch is left-padded to its longest row, and each micro-batch keeps that width. A short row then runs
+    the model over all the padding columns, and with ``micro_train_batch_size_per_gpu=1`` every row costs as
+    much as the longest. When True, each policy micro-batch drops the leading columns that are padding in all
+    its rows before the model runs: sequence columns down to its longest row, action columns down to its
+    longest response (using ``response_mask``, or falling back to ``loss_mask`` / ``attention_mask`` for SFT
+    ``DefaultCollator`` batches). Position ids come from the attention mask, so the real tokens see the same
+    inputs; only padding goes. Forward outputs are padded back to the batch's response length. Applies to
+    ``forward_backward`` (both PPO and SFT, with ``SFTConfig.trim_microbatch_padding`` forwarding here) and
+    the logprob ``forward`` path, not ``forward`` with a ``loss_fn``. When False (the default), the behavior
+    is the same as before this option existed. Packed rows (``remove_microbatch_padding``) and the Megatron
+    backend, which removes left padding on its own, are not changed."""
     recompute_old_logprobs_per_minibatch: bool = True
     """When True, recomputes policy/ref model logprobs (and critic values) per mini-batch using
     the same mini-batch + DP partition as the training step. When False, a single full-batch forward is run.

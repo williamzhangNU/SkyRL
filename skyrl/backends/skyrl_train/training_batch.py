@@ -720,3 +720,74 @@ def pad_training_input_batch(unpadded_batch: TrainingInputBatch, pad_size: int) 
     new_batch.metadata = new_metadata
 
     return new_batch
+
+
+def trim_microbatch_padding(batch: TrainingInputBatch) -> TrainingInputBatch:
+    """Drop the leading columns that are padding in every row of a left-padded micro-batch.
+
+    Rows are left-padded to the longest row of the whole batch: ``sequences`` and ``attention_mask`` to its longest
+    sequence, the per-action fields (width ``metadata["response_length"]``) to its longest response. The micro-batch
+    drops the leading sequence columns no row attends to, and the leading action columns no row's ``response_mask``
+    (or, when ``response_mask`` is absent as in SFT ``DefaultCollator``, its non-zero ``loss_mask`` / action-aligned
+    ``attention_mask`` tail) covers, keeping at least one sequence column more than the actions kept (the model reads
+    an action's logit at the column before it); its ``response_length`` becomes the action columns kept
+    (``untrimmed_response_length`` keeps the batch's). Fields that are not per-row tensors (``TensorList`` images,
+    ``None``) stay as they are. The batch is returned unchanged when nothing can go, when it has no attention mask,
+    packed rows (``sub_seq_lengths``), or a tensor whose second dimension is neither the sequence nor the action width
+    (or the two widths are equal): such a field could not be trimmed safely.
+    """
+    mask, response_mask = batch.get("attention_mask"), batch.get("response_mask")
+    if mask is None or batch.get("sub_seq_lengths") is not None or len(batch) == 0:
+        return batch
+    seq_len, num_actions = mask.shape[1], batch.metadata["response_length"]
+    if num_actions <= 0 or seq_len <= num_actions:
+        return batch
+    seq_cols = mask.any(dim=0).nonzero()
+    if len(seq_cols) == 0:
+        return batch
+    if response_mask is not None:
+        action_cols = response_mask.any(dim=0).nonzero()
+    else:
+        loss_mask = batch.get("loss_mask")
+        if isinstance(loss_mask, torch.Tensor) and loss_mask.dim() >= 2 and loss_mask.shape[1] == num_actions:
+            action_cols = (loss_mask != 0).any(dim=0).nonzero()
+        else:
+            action_cols = torch.empty((0, 1), dtype=torch.long)
+        if len(action_cols) == 0:
+            action_cols = mask[:, seq_len - num_actions :].any(dim=0).nonzero()
+    if len(action_cols) == 0:
+        return batch
+    keep_actions = num_actions - int(action_cols[0])
+    keep_seq = min(seq_len, max(seq_len - int(seq_cols[0]), keep_actions + 1))
+    if keep_seq == seq_len and keep_actions == num_actions:
+        return batch
+    trimmed = {}
+    for key, value in batch.items():
+        if not isinstance(value, torch.Tensor) or value.dim() < 2:
+            trimmed[key] = value
+        elif key in ("sequences", "attention_mask"):
+            trimmed[key] = value[:, seq_len - keep_seq :]
+        elif value.shape[1] == num_actions:
+            trimmed[key] = value[:, num_actions - keep_actions :]
+        else:
+            return batch
+    out = batch.__class__(trimmed)
+    # the batch's width stays what the worker reports (its response_length metric), as without the trim
+    out.metadata = {**(batch.metadata or {}), "response_length": keep_actions, "untrimmed_response_length": num_actions}
+    return out
+
+
+def left_pad_columns(batch: TrainingOutputBatch, width: int) -> TrainingOutputBatch:
+    """A micro-batch's outputs with every per-row tensor left-padded with zeros to ``width`` columns, as the
+    untrimmed micro-batch would have given them (see ``trim_microbatch_padding``)."""
+    padded = {}
+    for key, value in batch.items():
+        if isinstance(value, torch.Tensor) and value.dim() >= 2 and value.shape[1] < width:
+            pad = value.new_zeros((value.shape[0], width - value.shape[1], *value.shape[2:]))
+            value = torch.cat([pad, value], dim=1)
+        padded[key] = value
+    out = batch.__class__(padded)
+    out.metadata = batch.metadata
+    if out.metadata and "response_length" in out.metadata:
+        out.metadata = {**out.metadata, "response_length": width}
+    return out
