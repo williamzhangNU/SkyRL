@@ -517,7 +517,6 @@ def test_callbacks_fire_during_fully_async_training(monkeypatch):
         "on_log",
         # --- epoch boundary + cleanup ---
         "on_epoch_end",
-        "on_save",  # final
         "on_train_end",
     ]
     assert event_names == expected, f"unexpected event sequence: {event_names}"
@@ -535,11 +534,10 @@ def test_callbacks_fire_during_fully_async_training(monkeypatch):
     for snap in snaps_by_event["on_log"][1:]:
         assert {"trainer/epoch", "trainer/global_step", "eval/score"} <= set(snap["logs_keys"]), snap["logs_keys"]
         assert any(key.startswith("timing/") for key in snap["logs_keys"]), snap["logs_keys"]
-    # The final save runs after the loop has advanced global_step past the last trained step.
+    # Step 2 already saved via ckpt_interval=2, so the post-loop safety net skips a duplicate save.
     assert [(snap["global_step"], snap["ckpt_path"]) for snap in snaps_by_event["on_save"]] == [
         (1, _FAKE_CKPT_PATH),
         (2, _FAKE_CKPT_PATH),
-        (3, _FAKE_CKPT_PATH),
     ]
     assert snaps_by_event["on_train_end"][0]["global_step"] == 2
     for name, snap in recorder.events:
@@ -575,3 +573,71 @@ def test_optimizer_offload_to_disk_registers_release_callback(offload_dir):
     trainer._fire("on_train_end")
 
     assert calls == (["user"] if offload_dir is None else ["user", ("release", "policy")])
+
+
+def test_fully_async_trainer_final_save_uses_last_trained_step_and_skips_duplicate(monkeypatch):
+    """When stopping on max_training_steps, FullyAsyncRayPPOTrainer must decrement global_step before
+    its post-loop safety net (saving at step 1, not step 2) and skip the safety net if step 1 already saved."""
+    from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
+
+    for ckpt_interval, hf_save_interval in ((5, 5), (1, 1)):
+        cfg = _build_test_cfg()
+        cfg.trainer.epochs = 1
+        cfg.trainer.max_training_steps = 1
+        cfg.trainer.eval_interval = 0
+        cfg.trainer.ckpt_interval = ckpt_interval
+        cfg.trainer.hf_save_interval = hf_save_interval
+        cfg.trainer.fully_async.enabled = True
+        cfg.trainer.fully_async.simulate_training = False
+        cfg.trainer.fully_async.num_parallel_generation_workers = cfg.trainer.train_batch_size
+        cfg.trainer.policy_mini_batch_size = cfg.trainer.train_batch_size
+        cfg.trainer.algorithm.policy_loss_type = "rollout_is"
+        cfg.generator.batched = False
+
+        tokenizer = MagicMock()
+        tokenizer.pad_token_id = 0
+        tokenizer.eos_token_id = 2
+
+        recorder = RecorderCallback()
+        trainer = FullyAsyncRayPPOTrainer(
+            cfg=cfg,
+            tracker=MagicMock(),
+            tokenizer=tokenizer,
+            train_dataset=DummyDataset(size=4),
+            eval_dataset=DummyDataset(size=2),
+            inference_engine_client=None,
+            generator=MagicMock(),
+            callbacks=[recorder],
+        )
+        dispatch_mock = MagicMock()
+        dispatch_mock.save_weights_for_sampler = AsyncMock(return_value=None)
+        dispatch_mock.get_timing_metrics = MagicMock(return_value={})
+        trainer.dispatch = dispatch_mock
+
+        ckpt_steps: list[int] = []
+        hf_steps: list[int] = []
+
+        async def _collect(*_args, **_kwargs):
+            return [SimpleNamespace(uid="uid-0"), SimpleNamespace(uid="uid-1")], [], False
+
+        monkeypatch.setattr(trainer, "init_weight_sync_state", lambda: None)
+        monkeypatch.setattr(trainer, "_run_generate_for_a_group_loop", AsyncMock(return_value=None))
+        monkeypatch.setattr(trainer, "_collect_generation_mini_batch", _collect)
+        monkeypatch.setattr(
+            trainer, "convert_generation_group_mini_batch_to_training_input", lambda *_args: _stub_training_input()
+        )
+        monkeypatch.setattr(trainer, "_run_training", AsyncMock(return_value={"policy_loss": 0.42}))
+        monkeypatch.setattr(
+            trainer, "save_checkpoints", lambda: (ckpt_steps.append(trainer.global_step), _FAKE_CKPT_PATH)[1]
+        )
+        monkeypatch.setattr(trainer, "save_models", lambda: hf_steps.append(trainer.global_step))
+        monkeypatch.setattr(trainer._staleness_manager, "validate_state_at_epoch_end", AsyncMock(return_value=None))
+
+        asyncio.run(trainer.train())
+
+        assert ckpt_steps == [1]
+        assert hf_steps == [1]
+        on_save = [snap["global_step"] for name, snap in recorder.events if name == "on_save"]
+        on_train_end = [snap["global_step"] for name, snap in recorder.events if name == "on_train_end"]
+        assert on_save == [1]
+        assert on_train_end == [1]

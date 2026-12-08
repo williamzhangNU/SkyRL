@@ -503,6 +503,8 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
         pbar = tqdm(total=self.total_training_steps, initial=self.global_step, desc="Training Step Progress")
         self.global_step += 1  # start training at global_step 1
         stop_training = False
+        saved_ckpt_at_last_step = False
+        saved_hf_at_last_step = False
         self._profiler_start()
         generator_tasks: List[asyncio.Task] = []
         generators_done_watcher: Optional[asyncio.Task] = None
@@ -653,6 +655,8 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                         self._fire("on_eval_end", metrics=eval_metrics)
 
                     # 7. Checkpointing. At interval, at the last step of each epoch, and when a callback asks.
+                    saved_ckpt_at_last_step = False
+                    saved_hf_at_last_step = False
                     is_epoch_end = trained_steps_this_epoch == self.num_steps_per_epoch
                     ckpt_interval_save = self.cfg.trainer.ckpt_interval > 0 and (
                         is_epoch_end or self.global_step % self.cfg.trainer.ckpt_interval == 0
@@ -662,11 +666,13 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                             with self._phase_gauge.timed_phase("save_checkpoints", self.all_timings):
                                 ckpt_path = await asyncio.to_thread(self.save_checkpoints)
                         self._fire("on_save", ckpt_path=ckpt_path)
+                        saved_ckpt_at_last_step = True
                     if self.cfg.trainer.hf_save_interval > 0:
                         if is_epoch_end or self.global_step % self.cfg.trainer.hf_save_interval == 0:
                             async with self._step_deadline():
                                 with self._phase_gauge.timed_phase("save_hf_model", self.all_timings):
                                     await asyncio.to_thread(self.save_models)
+                            saved_hf_at_last_step = True
 
                     log_payload = {**self.all_metrics, **{"timing/" + k: v for k, v in self.all_timings.items()}}
                     if self._ray_gpu_monitor is not None:
@@ -748,19 +754,24 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
 
         pbar.close()
 
+        # The loop leaves global_step one past the last trained step; decrement before the final safety-net
+        # saves and callbacks, matching the synchronous trainer (trainer.py).
+        self.global_step -= 1
+
         if not stop_training:
             # All epochs completed: advance past the last epoch so resuming from the final checkpoint
             # does not redo the last epoch (whose consumed UIDs were cleared at its epoch end).
             self.epoch = self.cfg.trainer.epochs
 
         # safety net: always save final checkpoint at end of training.
-        if self.cfg.trainer.ckpt_interval > 0:
+        # Skip if we already saved at the last step.
+        if self.cfg.trainer.ckpt_interval > 0 and not saved_ckpt_at_last_step:
             async with self._step_deadline():
                 with self._phase_gauge.timed_phase("save_checkpoints", self.all_timings):
                     ckpt_path = await asyncio.to_thread(self.save_checkpoints)
                     logger.info("Saved final checkpoint.")
             self._fire("on_save", ckpt_path=ckpt_path)
-        if self.cfg.trainer.hf_save_interval > 0:
+        if self.cfg.trainer.hf_save_interval > 0 and not saved_hf_at_last_step:
             async with self._step_deadline():
                 with self._phase_gauge.timed_phase("save_hf_model", self.all_timings):
                     await asyncio.to_thread(self.save_models)
@@ -773,9 +784,6 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
             self.dispatch.finalize_pending_saves("critic")
 
         await self.finalize_metrics("success")
-        # The loop leaves global_step one past the last trained step; report the last trained step, as the
-        # synchronous trainer does.
-        self.global_step -= 1
         self._fire("on_train_end")
         self.tracker.finish()
         logger.info("Training done!")
