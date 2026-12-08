@@ -73,3 +73,18 @@ def test_processor_kwargs_must_be_a_mapping() -> None:
 
     with pytest.raises(ValueError, match="processor_kwargs must be a mapping"):
         build_backend("http://engine", mode="tokens", tokenizer="unused", processor_kwargs=["not", "a", "mapping"])
+
+
+def test_chat_template_kwargs_reach_the_renderer(monkeypatch: pytest.MonkeyPatch) -> None:
+    import skycap.tokens.renderer as renderer_module
+
+    built: dict = {}
+
+    class Recorder(FakeRenderer):
+        def __init__(self, tokenizer: str, **kwargs: object) -> None:
+            super().__init__()
+            built.update(kwargs, tokenizer=tokenizer)
+
+    monkeypatch.setattr(renderer_module, "RenderersRenderer", Recorder)
+    build_backend("http://engine", mode="tokens", tokenizer="t", chat_template_kwargs={"enable_thinking": False})
+    assert built["tokenizer"] == "t" and built["chat_template_kwargs"] == {"enable_thinking": False}
