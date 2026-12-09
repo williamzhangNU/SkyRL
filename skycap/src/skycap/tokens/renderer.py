@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import queue
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -191,8 +192,8 @@ class RenderersRenderer:
     (``TokensBackend._check_media``).
     """
 
-    #: How many encoded items ``features`` keeps.
-    ENCODED_CACHE = 256
+    #: How many encoded items ``features`` keeps (sized for concurrent multi-turn VLM rollouts).
+    ENCODED_CACHE = 4096
 
     def __init__(
         self,
@@ -202,6 +203,7 @@ class RenderersRenderer:
         thinking_retention: str = "all",
         chat_template_kwargs: Mapping[str, Any] | None = None,
         processor_kwargs: Mapping[str, Any] | None = None,
+        encoded_cache_size: int | None = None,
     ) -> None:
         from renderers import AutoRendererConfig, create_renderer
         from renderers.base import is_multimodal, load_tokenizer
@@ -243,7 +245,8 @@ class RenderersRenderer:
         # An item's encoded vLLM features (its processed arrays) don't depend on where its placeholders
         # sit; the offset is sent separately, in ``mm_placeholders``. So ``features`` keys this cache by the
         # item moved to offset 0, which is its content, and an image is encoded once, not every turn.
-        self._encode = lru_cache(maxsize=self.ENCODED_CACHE)(self._encode_item)
+        cache_size = _encoded_cache_size(self.ENCODED_CACHE, override=encoded_cache_size)
+        self._encode = lru_cache(maxsize=cache_size)(self._encode_item)
 
     @contextmanager
     def _checkout(self) -> Iterator[tuple[Any, Any]]:
@@ -426,3 +429,20 @@ class RenderersRenderer:
                 stream.step(backend, int(token))
             pieces = [stream.step(backend, int(token)) or "" for token in token_ids]
         return join_pieces(pieces)
+
+
+def _encoded_cache_size(default: int, *, override: int | None = None) -> int:
+    if override is not None:
+        if type(override) is not int or override < 1:
+            raise ValueError(f"encoded_cache_size must be an int >= 1, got {override!r}")
+        return override
+    raw = os.environ.get("SKYCAP_ENCODED_CACHE")
+    if raw is None or not raw.strip():
+        return default
+    try:
+        size = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"SKYCAP_ENCODED_CACHE must be an int >= 1, got {raw!r}") from exc
+    if size < 1:
+        raise ValueError(f"SKYCAP_ENCODED_CACHE must be an int >= 1, got {raw!r}")
+    return size

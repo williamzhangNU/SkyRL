@@ -848,3 +848,21 @@ async def test_one_full_render_costs_one_unbridged_call_not_the_rest_of_the_traj
         bridged = [call.bridged for node in graph if node.author == "model" for call in node.calls]
         assert bridged == [None, True, False, True, True]
         assert (await stack.finish(created["id"]))["unbridged_calls"] == 1
+
+
+def test_renderers_encoded_cache_default_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    from skycap.tokens.renderer import RenderersRenderer, _encoded_cache_size
+
+    assert RenderersRenderer.ENCODED_CACHE >= 4096
+    monkeypatch.delenv("SKYCAP_ENCODED_CACHE", raising=False)
+    assert _encoded_cache_size(RenderersRenderer.ENCODED_CACHE) == RenderersRenderer.ENCODED_CACHE
+    monkeypatch.setenv("SKYCAP_ENCODED_CACHE", "8192")
+    assert _encoded_cache_size(RenderersRenderer.ENCODED_CACHE) == 8192
+    assert _encoded_cache_size(RenderersRenderer.ENCODED_CACHE, override=16384) == 16384
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="encoded_cache_size"):
+            _encoded_cache_size(RenderersRenderer.ENCODED_CACHE, override=bad)  # type: ignore[arg-type]
+    for bad in ("0", "-1", "abc"):
+        monkeypatch.setenv("SKYCAP_ENCODED_CACHE", bad)
+        with pytest.raises(ValueError, match="SKYCAP_ENCODED_CACHE"):
+            _encoded_cache_size(RenderersRenderer.ENCODED_CACHE)

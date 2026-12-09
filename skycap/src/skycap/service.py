@@ -60,6 +60,7 @@ def build_backend(
     sampling_mask: bool = False,
     logprobs_mode: str = "processed_logprobs",
     use_raw_content: bool = False,
+    encoded_cache_size: int | None = None,
 ) -> Backend:
     """What ``skycap serve`` and ``CaptureService`` run, from the options they share.
 
@@ -89,6 +90,7 @@ def build_backend(
             size=renderer_pool_size,
             chat_template_kwargs=chat_template_kwargs,
             processor_kwargs=processor_kwargs,
+            encoded_cache_size=encoded_cache_size,
         )
     return TokensBackend(
         upstream_url,
@@ -137,6 +139,7 @@ class CaptureService:
         sampling_mask: bool = False,
         logprobs_mode: str = "processed_logprobs",
         use_raw_content: bool = False,
+        encoded_cache_size: int | None = None,
         record_dir: str | None = None,
         record_mirror: str | RecordMirror | None = None,
         record_mirror_config: Mapping[str, Any] | None = None,
@@ -165,6 +168,7 @@ class CaptureService:
             sampling_mask=sampling_mask,
             logprobs_mode=logprobs_mode,
             use_raw_content=use_raw_content,
+            encoded_cache_size=encoded_cache_size,
         )
         self.server = CaptureServer(
             backend,
