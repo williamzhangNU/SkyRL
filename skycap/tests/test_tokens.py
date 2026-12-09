@@ -749,6 +749,14 @@ async def test_an_override_wins_over_a_callers_max_completion_tokens() -> None:
         assert stack.engine.requests[0]["sampling_params"]["max_tokens"] == 50
 
 
+async def test_thinking_token_budget_sampling_override_reaches_engine() -> None:
+    async with token_stack(sampling_overrides={"thinking_token_budget": 1024}) as stack:
+        created = await stack.create()
+        await client(created["base_url"]).chat.completions.create(model="policy", messages=[user("q")])
+
+        assert stack.engine.requests[0]["sampling_params"]["thinking_token_budget"] == 1024
+
+
 async def test_models_is_the_engines_list_without_a_configured_model() -> None:
     async with token_stack() as stack:
         created = await stack.create()

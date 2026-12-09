@@ -62,6 +62,7 @@ class VLLMEngine:
             "presence_penalty",
             "min_tokens",
             "ignore_eos",
+            "thinking_token_budget",
         }
     )
 
