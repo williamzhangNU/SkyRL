@@ -1,5 +1,5 @@
 import logging
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -410,6 +410,58 @@ def compute_prompt_boundaries(uids: List[str]) -> List[Tuple[int, int]]:
     if uids:
         boundaries.append((start, len(uids)))
     return boundaries
+
+
+def compute_trajectory_boundaries(is_last_step: Optional[Sequence[bool]], batch_size: int) -> List[Tuple[int, int]]:
+    """Compute per-trajectory ``(start, end)`` slices from a flat ``is_last_step`` list.
+
+    In step-wise training a trajectory spans consecutive rows, and its last row has
+    ``is_last_step=True``. Without ``is_last_step`` each row is its own trajectory.
+
+    Args:
+        is_last_step: Per-row flag that the row ends a trajectory, or None.
+        batch_size: Number of rows in the batch.
+
+    Returns:
+        List of (start, end) indices, one per trajectory, in order.
+
+    Example: is_last_step = [False, True, True, False, False, True] -> [(0, 2), (2, 3), (3, 6)]
+    """
+    if is_last_step is None:
+        return [(i, i + 1) for i in range(batch_size)]
+    if len(is_last_step) != batch_size:
+        raise ValueError(f"is_last_step has {len(is_last_step)} entries for a batch of {batch_size} rows")
+    if batch_size > 0 and not is_last_step[-1]:
+        raise ValueError(f"The last row must end a trajectory (is_last_step[-1] is False). Full: {list(is_last_step)}")
+    boundaries: List[Tuple[int, int]] = []
+    start = 0
+    for i, last in enumerate(is_last_step):
+        if last:
+            boundaries.append((start, i + 1))
+            start = i + 1
+    return boundaries
+
+
+def slice_trajectory_boundaries(
+    trajectory_boundaries: List[Tuple[int, int]], start: int, end: int
+) -> List[Tuple[int, int]]:
+    """Select the trajectories of the mini-batch ``[start, end)`` and rebase them to it.
+
+    The selected trajectories must be non-empty and tile ``[0, end - start)`` exactly: a trajectory
+    that crosses a mini-batch edge would get its 1/T weight in two mini-batches.
+    """
+    sliced = [(t_start - start, t_end - start) for t_start, t_end in trajectory_boundaries if start <= t_start < end]
+    starts = [0] + [t_end for _, t_end in sliced]
+    if (
+        starts[-1] != end - start
+        or any(t_start != prev_end for (t_start, _), prev_end in zip(sliced, starts))
+        or any(t_end <= t_start for t_start, t_end in sliced)
+    ):
+        raise ValueError(
+            f"Trajectories must tile the mini-batch [{start}, {end}) without crossing its edges; "
+            f"got {sliced} (relative to {start})"
+        )
+    return sliced
 
 
 def compute_prompt_mini_batch_boundaries(

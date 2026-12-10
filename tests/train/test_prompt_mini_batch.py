@@ -15,6 +15,8 @@ from skyrl.backends.skyrl_train.training_batch import TrainingInputBatch
 from skyrl.train.dataset.preprocess import (
     compute_prompt_boundaries,
     compute_prompt_mini_batch_boundaries,
+    compute_trajectory_boundaries,
+    slice_trajectory_boundaries,
 )
 
 # ---------------------------------------------------------------------------
@@ -93,6 +95,44 @@ class TestComputePromptBoundaries:
         uids = ["p0", "p0", "p1", "p0"]
         with pytest.raises(AssertionError, match="uid 'p0' appears in non-contiguous positions at index 3."):
             compute_prompt_boundaries(uids)
+
+
+class TestComputeTrajectoryBoundaries:
+    def test_stepwise(self):
+        is_last_step = [False, False, True, True, False, True]
+        assert compute_trajectory_boundaries(is_last_step, 6) == [(0, 3), (3, 4), (4, 6)]
+
+    def test_none_is_one_row_per_trajectory(self):
+        assert compute_trajectory_boundaries(None, 3) == [(0, 1), (1, 2), (2, 3)]
+
+    def test_empty(self):
+        assert compute_trajectory_boundaries([], 0) == []
+        assert compute_trajectory_boundaries(None, 0) == []
+
+    def test_length_mismatch_raises(self):
+        with pytest.raises(ValueError, match="is_last_step has 2 entries for a batch of 3 rows"):
+            compute_trajectory_boundaries([False, True], 3)
+
+    def test_unterminated_last_trajectory_raises(self):
+        with pytest.raises(ValueError, match="last row must end a trajectory"):
+            compute_trajectory_boundaries([True, False, False], 3)
+
+
+class TestSliceTrajectoryBoundaries:
+    def test_rebases_trajectories_of_each_mini_batch(self):
+        boundaries = [(0, 3), (3, 4), (4, 6), (6, 9)]
+        assert slice_trajectory_boundaries(boundaries, 0, 4) == [(0, 3), (3, 4)]
+        assert slice_trajectory_boundaries(boundaries, 4, 9) == [(0, 2), (2, 5)]
+
+    @pytest.mark.parametrize("start, end", [(0, 2), (2, 6), (1, 4), (4, 10)])
+    def test_trajectory_crossing_mini_batch_edge_raises(self, start, end):
+        boundaries = [(0, 3), (3, 4), (4, 6), (6, 9)]
+        with pytest.raises(ValueError, match="must tile the mini-batch"):
+            slice_trajectory_boundaries(boundaries, start, end)
+
+    def test_empty_trajectory_raises(self):
+        with pytest.raises(ValueError, match="must tile the mini-batch"):
+            slice_trajectory_boundaries([(0, 0), (0, 2)], 0, 2)
 
 
 class TestComputePromptMiniBatchBoundaries:
@@ -682,6 +722,52 @@ class TestTailPadIsolation:
         t_pad._normalize_advantages(padded, mini_batch_boundaries=[(0, 5)])
         assert torch.allclose(padded["advantages"][:5], unpadded["advantages"], atol=1e-6)
         assert torch.all(padded["advantages"][5:] == 0.0)
+
+    @staticmethod
+    def _make_reduction_batch(advantages: torch.Tensor, loss_mask: torch.Tensor) -> TrainingInputBatch:
+        batch = TrainingInputBatch(
+            {
+                "advantages": advantages.clone(),
+                "response_mask": torch.ones_like(loss_mask, dtype=torch.long),
+                "loss_mask": loss_mask.clone(),
+            }
+        )
+        batch.metadata = {"pad_size": 0}
+        return batch
+
+    @pytest.mark.parametrize("loss_reduction", ["sequence_mean", "seq_mean_token_sum_norm"])
+    def test_normalize_advantages_weights_trajectories_per_mini_batch(self, loss_reduction):
+        """Step-wise rows of one trajectory share its 1/T weight inside their own mini-batch."""
+        # Mini-batch 0: trajectory (0, 3) with 3 steps, trajectory (3, 4) with 1 step.
+        # Mini-batch 1: trajectories (4, 5) and (5, 7).
+        advantages = torch.tensor([[1.0, 1.0], [1.0, 1.0], [1.0, 1.0], [2.0, 2.0], [4.0, 4.0], [6.0, 6.0], [6.0, 6.0]])
+        loss_mask = torch.tensor([[1.0, 0.0], [1.0, 1.0], [1.0, 1.0], [1.0, 1.0], [1.0, 1.0], [1.0, 0.0], [1.0, 0.0]])
+        trainer = self._make_trainer()
+        trainer.cfg.trainer.algorithm.loss_reduction = loss_reduction
+        trainer.cfg.trainer.algorithm.max_seq_len = 4
+        batch = self._make_reduction_batch(advantages, loss_mask)
+        trainer._normalize_advantages(
+            batch,
+            mini_batch_boundaries=[(0, 4), (4, 7)],
+            trajectory_boundaries=[(0, 3), (3, 4), (4, 5), (5, 7)],
+        )
+        losses = [(batch["advantages"][s:e] * loss_mask[s:e]).sum() for s, e in [(0, 4), (4, 7)]]
+        if loss_reduction == "sequence_mean":
+            # token mean per trajectory, mean over the T=2 trajectories of each mini-batch
+            expected = [(1.0 + 2.0) / 2, (4.0 + 6.0) / 2]
+        else:
+            # token sum per trajectory / max_seq_len, mean over the T=2 trajectories
+            expected = [(5.0 + 4.0) / (2 * 4), (8.0 + 12.0) / (2 * 4)]
+        assert torch.allclose(torch.stack(losses), torch.tensor(expected))
+
+    def test_normalize_advantages_rejects_trajectory_split_across_mini_batches(self):
+        trainer = self._make_trainer()
+        trainer.cfg.trainer.algorithm.loss_reduction = "sequence_mean"
+        batch = self._make_reduction_batch(torch.ones(4, 2), torch.ones(4, 2))
+        with pytest.raises(ValueError, match="must tile the mini-batch"):
+            trainer._normalize_advantages(
+                batch, mini_batch_boundaries=[(0, 2), (2, 4)], trajectory_boundaries=[(0, 3), (3, 4)]
+            )
 
     def test_apply_reward_kl_penalty_excludes_tail_pad(self):
         unpadded = self._make_stepwise_batch(pad_size=0)

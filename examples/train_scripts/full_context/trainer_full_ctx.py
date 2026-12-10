@@ -115,7 +115,12 @@ class FullCtxTrainer(RayPPOTrainer):
         """Same loop as RayPPOTrainer._execute_training_step, timing forward_backward and optim_step."""
         boundaries = data.metadata[f"{model}_mini_batch_boundaries"]
         if model == "policy":
-            data = self._normalize_advantages(data, boundaries, data.metadata.get("policy_prompt_boundaries"))
+            data = self._normalize_advantages(
+                data,
+                boundaries,
+                data.metadata.get("policy_prompt_boundaries"),
+                data.metadata.get("policy_trajectory_boundaries"),
+            )
         all_metrics: Dict[str, List[float]] = defaultdict(list)
         all_chunk_refs = self.dispatch.stage_data(model, data, boundaries)
         fwd_bwd_s = optim_s = 0.0

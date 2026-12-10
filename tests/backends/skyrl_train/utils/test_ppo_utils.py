@@ -712,6 +712,101 @@ class TestApplyLossReductionToAdvantagesMinibatch:
         loss = reduce_loss(scaled, loss_mask)
         assert torch.allclose(loss, torch.tensor(4.25))
 
+    def test_sequence_mean_trajectory_split_invariant(self):
+        """A trajectory split into step rows gets the same loss as the same tokens in one row."""
+        # Trajectory A: 4 valid tokens; trajectory B: 2 valid tokens.
+        whole_adv = torch.tensor([[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 0.0, 0.0]])
+        whole_mask = torch.tensor([[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0]])
+        # Trajectory A split into 3 step rows (1 + 2 + 1 tokens), then trajectory B.
+        split_adv = torch.tensor([[1.0, 0.0], [2.0, 3.0], [4.0, 0.0], [5.0, 6.0]])
+        split_mask = torch.tensor([[1.0, 0.0], [1.0, 1.0], [1.0, 0.0], [1.0, 1.0]])
+        whole = apply_loss_reduction_to_advantages_minibatch(
+            advantages=whole_adv,
+            loss_mask=whole_mask,
+            loss_reduction="sequence_mean",
+            micro_batch_size=1,
+            max_seq_len=4,
+            trajectory_boundaries=[(0, 1), (1, 2)],
+        )
+        split = apply_loss_reduction_to_advantages_minibatch(
+            advantages=split_adv,
+            loss_mask=split_mask,
+            loss_reduction="sequence_mean",
+            micro_batch_size=1,
+            max_seq_len=4,
+            trajectory_boundaries=[(0, 3), (3, 4)],
+        )
+        # A: (1+2+3+4)/4 = 2.5; B: (5+6)/2 = 5.5; mean = 4.0
+        assert torch.allclose(reduce_loss(whole, whole_mask), torch.tensor(4.0))
+        assert torch.allclose(reduce_loss(split, split_mask), torch.tensor(4.0))
+
+    def test_sequence_mean_trajectory_equal_weight_mixed_steps(self):
+        """A 1-step and a 3-step trajectory each get weight 1/T, not 1/rows."""
+        advantages = torch.tensor([[1.0, 1.0], [3.0, 3.0], [3.0, 3.0], [3.0, 3.0]])
+        loss_mask = torch.ones(4, 2)
+        scaled = apply_loss_reduction_to_advantages_minibatch(
+            advantages=advantages,
+            loss_mask=loss_mask,
+            loss_reduction="sequence_mean",
+            micro_batch_size=1,
+            max_seq_len=2,
+            trajectory_boundaries=[(0, 1), (1, 4)],
+        )
+        # Per trajectory token mean: 1.0 and 3.0 -> mean over T=2 trajectories = 2.0
+        # (per-row sequence_mean would give (1 + 3 + 3 + 3) / 4 = 2.5).
+        assert torch.allclose(reduce_loss(scaled, loss_mask), torch.tensor(2.0))
+        assert torch.allclose(scaled[0], torch.tensor([0.25, 0.25]))
+        assert torch.allclose(scaled[1:], torch.full((3, 2), 0.25))
+
+    @pytest.mark.parametrize("loss_reduction", ["sequence_mean", "seq_mean_token_sum_norm"])
+    def test_single_step_trajectories_bit_identical(self, loss_reduction):
+        """With one row per trajectory, trajectory weighting equals the per-row reduction exactly."""
+        gen = torch.Generator().manual_seed(0)
+        advantages = torch.randn(5, 7, generator=gen)
+        loss_mask = (torch.rand(5, 7, generator=gen) > 0.4).float()
+        loss_mask[2] = 0.0  # an all-masked row
+        kwargs = dict(
+            advantages=advantages,
+            loss_mask=loss_mask,
+            loss_reduction=loss_reduction,
+            micro_batch_size=1,
+            max_seq_len=7,
+        )
+        legacy = apply_loss_reduction_to_advantages_minibatch(**kwargs)
+        with_none = apply_loss_reduction_to_advantages_minibatch(**kwargs, trajectory_boundaries=None)
+        per_row = apply_loss_reduction_to_advantages_minibatch(
+            **kwargs, trajectory_boundaries=[(i, i + 1) for i in range(5)]
+        )
+        assert torch.equal(legacy, with_none)
+        assert torch.equal(legacy, per_row)
+
+    def test_seq_mean_token_sum_norm_trajectory(self):
+        """Dr. GRPO: sum tokens of each trajectory / max_seq_len, then mean over trajectories."""
+        advantages = torch.tensor([[2.0, 3.0], [9.0, 12.0], [1.0, 1.0]])
+        loss_mask = torch.tensor([[1.0, 1.0], [1.0, 0.0], [1.0, 1.0]])
+        scaled = apply_loss_reduction_to_advantages_minibatch(
+            advantages=advantages,
+            loss_mask=loss_mask,
+            loss_reduction="seq_mean_token_sum_norm",
+            micro_batch_size=1,
+            max_seq_len=10,
+            trajectory_boundaries=[(0, 2), (2, 3)],
+        )
+        # traj 0: (2+3+9)/10 = 1.4; traj 1: (1+1)/10 = 0.2; mean over T=2 = 0.8
+        assert torch.allclose(reduce_loss(scaled, loss_mask), torch.tensor(0.8))
+
+    def test_empty_trajectory_boundaries_raise(self):
+        """An empty trajectory list on a non-empty mini-batch would silently zero its advantages."""
+        with pytest.raises(ValueError, match="trajectory_boundaries"):
+            apply_loss_reduction_to_advantages_minibatch(
+                advantages=torch.ones(2, 2),
+                loss_mask=torch.ones(2, 2),
+                loss_reduction="sequence_mean",
+                micro_batch_size=1,
+                max_seq_len=2,
+                trajectory_boundaries=[],
+            )
+
     def test_prompt_mean_requires_boundaries(self):
         """prompt_mean without prompt_boundaries should raise ValueError."""
         advantages = torch.tensor([[1.0, 2.0]])

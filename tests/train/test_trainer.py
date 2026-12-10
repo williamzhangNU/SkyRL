@@ -146,6 +146,50 @@ def test_convert_to_training_input_records_sample_support_metrics(dummy_config, 
     assert trainer.all_metrics["generate/sample_support_full_fraction"] == 0.25
 
 
+def test_convert_to_training_input_records_trajectory_boundaries(
+    dummy_config, dummy_tokenizer, dummy_generator
+):
+    """Step-wise batches carry per-trajectory boundaries computed from ``is_last_step`` before DP padding:
+    the batch-tail pad rows (dp_size 4) get no trajectory."""
+    for step_wise in (True, False):
+        dummy_config.trainer.policy_mini_batch_size = 2
+        dummy_config.generator.step_wise_trajectories = step_wise
+        trainer = RayPPOTrainer(
+            cfg=dummy_config,
+            tracker=None,
+            tokenizer=dummy_tokenizer,
+            train_dataset=DummyDataset(),
+            eval_dataset=None,
+            inference_engine_client=None,
+            generator=dummy_generator,
+        )
+        trainer.dispatch = MagicMock()
+        trainer.dispatch.get_lcm_dp_size.return_value = 4
+        if step_wise:
+            # uid1's trajectory has 2 step rows, uid2's has 1.
+            generator_output = {
+                "prompt_token_ids": [[1, 2], [1, 2, 4], [3]],
+                "response_ids": [[4], [5, 6], [7, 8]],
+                "rewards": [[0.0], [0.0, 1.0], [0.0, 1.0]],
+                "loss_masks": [[1], [1, 1], [1, 1]],
+                "is_last_step": [False, True, True],
+            }
+            uids, expected = ["uid1", "uid1", "uid2"], [(0, 2), (2, 3)]
+        else:
+            generator_output = {
+                "prompt_token_ids": [[1, 2], [3]],
+                "response_ids": [[4], [7, 8]],
+                "rewards": [[1.0], [0.0, 1.0]],
+                "loss_masks": [[1], [1, 1]],
+            }
+            uids, expected = ["uid1", "uid2"], None
+
+        batch = trainer.convert_to_training_input(generator_output, uids)
+
+        assert len(batch) == 4 and batch.metadata["pad_size"] == 4 - len(uids)
+        assert batch.metadata["policy_trajectory_boundaries"] == expected
+
+
 def test_calculate_kl_create_experience_batched(dummy_config):
     trainer = RayPPOTrainer(
         cfg=dummy_config,

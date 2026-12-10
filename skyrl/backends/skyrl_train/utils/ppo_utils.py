@@ -1223,6 +1223,7 @@ def apply_loss_reduction_to_advantages_minibatch(
     micro_batch_size: int,
     max_seq_len: int,
     prompt_boundaries: Optional[List[Tuple[int, int]]] = None,
+    trajectory_boundaries: Optional[List[Tuple[int, int]]] = None,
 ) -> torch.Tensor:
     """Scale advantages so that summing produces the desired loss reduction.
 
@@ -1236,12 +1237,18 @@ def apply_loss_reduction_to_advantages_minibatch(
         max_seq_len: Maximum sequence length.
         prompt_boundaries: Mini-batch-relative (start, end) slices grouping the sequences of
             each prompt. Required for "prompt_mean"; ignored otherwise.
+        trajectory_boundaries: Mini-batch-relative (start, end) slices grouping the step rows of
+            each trajectory (step-wise training). Used by "sequence_mean" and
+            "seq_mean_token_sum_norm" so each trajectory, not each step row, gets weight 1/T.
+            None means one row per trajectory.
 
     Returns:
         Scaled advantages tensor.
     """
     batch_size = advantages.shape[0]
     normalized_advantages = torch.zeros_like(advantages)
+    if trajectory_boundaries is not None and not trajectory_boundaries and batch_size > 0:
+        raise ValueError(f"`trajectory_boundaries` is empty for a mini-batch of {batch_size} rows")
 
     # Option 1: token mean
     if loss_reduction == "token_mean":
@@ -1262,12 +1269,24 @@ def apply_loss_reduction_to_advantages_minibatch(
             normalized_advantages[start_idx:end_idx] = mb_advantages
 
     # Option 2: sequence mean
+    # With trajectory_boundaries, token [i, t] of trajectory tau is scaled by 1 / (T * N_tau), where
+    # N_tau counts the loss tokens of all step rows of tau: the DeepSeekMath GRPO objective, which
+    # does not change when a trajectory is split into more step rows.
     elif loss_reduction == "sequence_mean":
-        normalized_advantages = advantages / (batch_size * loss_mask.sum(dim=-1, keepdim=True).clamp(min=1))
+        if trajectory_boundaries is None:
+            normalized_advantages = advantages / (batch_size * loss_mask.sum(dim=-1, keepdim=True).clamp(min=1))
+        else:
+            num_trajectories = len(trajectory_boundaries)
+            for t_start, t_end in trajectory_boundaries:
+                trajectory_tokens = loss_mask[t_start:t_end].sum().clamp(min=1)
+                normalized_advantages[t_start:t_end] = advantages[t_start:t_end] / (
+                    num_trajectories * trajectory_tokens
+                )
 
     # Option 3: Dr. GRPO style loss reduction to avoid length bias by normalizing by a constant
     elif loss_reduction == "seq_mean_token_sum_norm":
-        normalized_advantages = advantages / (batch_size * max_seq_len)
+        num_sequences = batch_size if trajectory_boundaries is None else len(trajectory_boundaries)
+        normalized_advantages = advantages / (num_sequences * max_seq_len)
 
     # Option 4: Prompt level mean - token mean within each prompt, then average over all prompts.
     # A "prompt" is a group of sequences sharing the same prompt (e.g. the n_samples_per_prompt
