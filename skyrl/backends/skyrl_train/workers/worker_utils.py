@@ -25,6 +25,11 @@ from skyrl.train.dataset.replay_buffer import Experience
 # Summing it would multiply the reported value by the microbatch (and DP) count -- e.g. a true
 # ~0.5 nats reads as ~44. Keep these averaged regardless of `sum_loss_metrics`.
 MEAN_LOSS_METRICS = frozenset({"mtp_loss", "draft_loss"})
+# Metrics that are undefined on a micro-batch without data (the off-policy `is_ratio_*` metrics on
+# a micro-batch without loss tokens), which reports NaN for them. Their reductions skip NaN entries
+# and ranks, and are NaN only when no entry has data. Every other metric keeps NaN, so a numerical
+# NaN (policy_loss, grad_norm, policy_entropy, ...) always reaches the logs.
+NAN_SKIP_PREFIXES = ("is_ratio_",)
 # Per-micro-batch abs diff between train-step and rollout logprobs. The moments (`_mean`,
 # `_sq_mean`) and `_max`/`_min` reduce correctly across micro-batches, DP ranks, and
 # mini-batches; the std is reconstructed from the moments downstream.
@@ -34,6 +39,12 @@ MINIBATCH_ROLLOUT_LOGPROB_DIFF_SQ_MEAN_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_P
 MINIBATCH_ROLLOUT_LOGPROB_DIFF_MAX_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_max"
 MINIBATCH_ROLLOUT_LOGPROB_DIFF_MIN_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_min"
 MINIBATCH_ROLLOUT_LOGPROB_DIFF_STD_KEY = f"{MINIBATCH_ROLLOUT_LOGPROB_DIFF_PREFIX}_std"
+
+
+def _skips_nan(key: str) -> bool:
+    """Whether metric ``key`` skips NaN: matched on its last ``/`` segment, as workers namespace
+    loss metrics (``loss_metrics/is_ratio_mean``)."""
+    return key.rsplit("/", 1)[-1].startswith(NAN_SKIP_PREFIXES)
 
 
 def get_inference_weight_prefix(is_multimodal_lm_only: bool) -> str:
@@ -84,6 +95,9 @@ def reduce_metrics(metrics: Dict[str, List[float]], sum_loss_metrics: bool = Fal
     This should be used if the scaling is already done at the advantage level.
     See `apply_loss_reduction_to_advantages_minibatch` for more details.
 
+    Metrics that `_skips_nan` names (`is_ratio_*`, also as `loss_metrics/is_ratio_*`) skip NaN
+    entries (micro-batches without data); with no other entry the result is NaN.
+
     Args:
         metrics: Dictionary of metrics with keys as metric names and values as lists of metric values.
             The list of values corresponds to micro-batches within a single mini-batch.
@@ -96,6 +110,11 @@ def reduce_metrics(metrics: Dict[str, List[float]], sum_loss_metrics: bool = Fal
         if not all(isinstance(x, (int, float)) for x in v):
             print(f"Metrics for key {k} are not all numbers: {v}")
             continue
+        if _skips_nan(k):
+            v = [x for x in v if not math.isnan(x)]
+            if not v:
+                reduced_metrics[k] = float("nan")
+                continue
         if k.endswith("_max"):
             reduced_metrics[k] = max(v)
         elif k.endswith("_min"):
@@ -119,6 +138,10 @@ def all_reduce_metrics(
     If sum_loss_metrics is True, metrics named ``loss`` or ending in ``_loss`` are summed
     instead of averaged.
 
+    Metrics that `_skips_nan` names (`is_ratio_*`, also as `loss_metrics/is_ratio_*`) reduce
+    over the ranks whose value is not NaN, and are NaN when no rank has a value. Every other
+    metric is reduced as is.
+
     Args:
         metrics: Dictionary of metric name to scalar value.
         strategy: Distributed strategy for all-reduce.
@@ -136,14 +159,51 @@ def all_reduce_metrics(
     mean_metrics = {
         k: v for k, v in metrics.items() if k not in min_metrics and k not in max_metrics and k not in sum_metrics
     }
-    status_mean = strategy.all_reduce(mean_metrics, op="mean", group=group)
-    status_min = strategy.all_reduce(min_metrics, op="min", group=group)
-    status_max = strategy.all_reduce(max_metrics, op="max", group=group)
+    group_size = None
+    if any(_skips_nan(k) for k in mean_metrics):
+        group_size = int(dist.get_world_size(group) if group is not None else strategy.world_size)
+    status_mean = strategy.all_reduce(
+        {k: _pack_present(k, v, group_size) for k, v in mean_metrics.items()}, op="mean", group=group
+    )
+    status_mean = {k: _unpack_present(k, v, group_size) for k, v in status_mean.items()}
+    status_min = _all_reduce_skipping_nan(min_metrics, strategy, "min", math.inf, group)
+    status_max = _all_reduce_skipping_nan(max_metrics, strategy, "max", -math.inf, group)
     status_sum = strategy.all_reduce(sum_metrics, op="sum", group=group)
     status_mean.update(status_min)
     status_mean.update(status_max)
     status_mean.update(status_sum)
     return status_mean
+
+
+def _pack_present(key: str, value: float, group_size: Optional[int]):
+    """For a NaN-skipping metric, ``[value or 0, group_size or 0]``: the strategy's mean all-reduce
+    (divide by the group size, then sum) turns it into the plain mean with NaN counted as 0 and the
+    number of ranks with a value (exact: group_size / group_size is 1.0). Other metrics: unchanged."""
+    if not _skips_nan(key):
+        return value
+    return torch.tensor([0.0, 0.0] if math.isnan(value) else [value, float(group_size)], dtype=torch.float32)
+
+
+def _unpack_present(key: str, reduced, group_size: Optional[int]) -> float:
+    if not _skips_nan(key):
+        return reduced
+    total, count = reduced.tolist()
+    if count == group_size:  # every rank had a value: the plain mean, bit for bit
+        return total
+    if count == 0:
+        return float("nan")
+    return total * group_size / count
+
+
+def _all_reduce_skipping_nan(
+    metrics: Dict[str, float], strategy: DistributedStrategy, op: str, identity: float, group=None
+) -> Dict[str, float]:
+    """MIN / MAX all-reduce in which a NaN-skipping metric's NaN acts as the identity of ``op``
+    (+inf for min, -inf for max), and an identity result reads NaN again."""
+    skips = {k for k in metrics if _skips_nan(k)}
+    sent = {k: identity if k in skips and math.isnan(v) else v for k, v in metrics.items()}
+    reduced = strategy.all_reduce(sent, op=op, group=group)
+    return {k: math.nan if k in skips and v == identity else v for k, v in reduced.items()}
 
 
 class BaseBatchIterator:
