@@ -175,7 +175,9 @@ class TensorBatch(dict, Generic[DictType]):
     metadata: Optional[Dict[str, Any]] = None
 
     # These fields may be backed by read-only shared memory after deserialization.
-    ZERO_COPY_KEYS: frozenset[str] = frozenset({"rollout_expert_indices", SAMPLE_SUPPORT_FIELD})
+    ZERO_COPY_KEYS: frozenset[str] = frozenset(
+        {"rollout_expert_indices", SAMPLE_SUPPORT_FIELD, "pixel_values", "image_grid_thw"}
+    )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -320,7 +322,7 @@ class TensorBatch(dict, Generic[DictType]):
             elif isinstance(value, TensorList):
                 batch_dict[key] = {
                     "format": TensorFormat.TENSOR_LIST,
-                    "items": [_serialize_tensor(t) for t in value.tensors],
+                    "items": [_serialize_tensor(t, zero_copy=zero_copy) for t in value.tensors],
                 }
             elif isinstance(value, PackedTensor):
                 batch_dict[key] = {

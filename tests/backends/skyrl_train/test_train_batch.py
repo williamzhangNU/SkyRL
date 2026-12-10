@@ -18,6 +18,7 @@ from skyrl.backends.skyrl_train.training_batch import (
     _deserialize_tensor,
     _serialize_tensor,
     append_packed_field_padding,
+    append_tensor_list_padding,
     make_packed_field_padding,
     packed_dummy_row_segments,
     pad_training_input_batch,
@@ -841,6 +842,12 @@ _ZERO_COPY_PAYLOADS: dict[str, Callable[[], BatchField]] = {
         [torch.randint(0, 32_000, (length, 20)) for length in _ZERO_COPY_SEGMENT_LENGTHS],
         logprobs=[-torch.rand(length, 20) for length in _ZERO_COPY_SEGMENT_LENGTHS],
     ),
+    "pixel_values": lambda: TensorList(
+        [torch.randn(length, 16, dtype=torch.float32) for length in _ZERO_COPY_SEGMENT_LENGTHS]
+    ),
+    "image_grid_thw": lambda: TensorList(
+        [torch.ones((length, 3), dtype=torch.int64) for length in _ZERO_COPY_SEGMENT_LENGTHS]
+    ),
 }
 
 
@@ -848,6 +855,8 @@ def _zero_copy_buffers(value: BatchField) -> list[torch.Tensor]:
     """Return the out-of-band buffers of a zero-copy field."""
     if isinstance(value, PackedRaggedTensor):
         return [*value.columns, value.row_offsets]
+    if isinstance(value, TensorList):
+        return list(value.tensors)
     return [value.values if isinstance(value, PackedTensor) else value]
 
 
@@ -930,6 +939,124 @@ def test_zero_copy_falls_back_for_bfloat16():
     values = torch.randn(3, 4, dtype=torch.bfloat16)
 
     assert _serialize_tensor(values, zero_copy=True)["format"] == TensorFormat.TORCH
+
+
+def test_tensor_list_zero_copy_uses_numpy_view_and_falls_back_for_bfloat16():
+    """TensorList forwards zero_copy only for opted-in keys and keeps bfloat16 on TORCH fallback."""
+    batch = TensorBatch(
+        {
+            "pixel_values": TensorList(
+                [torch.randn(8, 16, dtype=torch.float32), torch.randn(4, 16, dtype=torch.float32)]
+            ),
+            "image_grid_thw": TensorList(
+                [torch.ones((2, 3), dtype=torch.int64), torch.ones((1, 3), dtype=torch.int64)]
+            ),
+            "custom_list": TensorList([torch.randn(2, 4, dtype=torch.float32), torch.randn(3, 4, dtype=torch.float32)]),
+        }
+    )
+    state = batch.__getstate__()["batch_dict"]
+    assert [item["format"] for item in state["pixel_values"]["items"]] == [
+        TensorFormat.NUMPY_VIEW,
+        TensorFormat.NUMPY_VIEW,
+    ]
+    assert [item["format"] for item in state["image_grid_thw"]["items"]] == [
+        TensorFormat.NUMPY_VIEW,
+        TensorFormat.NUMPY_VIEW,
+    ]
+    assert [item["format"] for item in state["custom_list"]["items"]] == [
+        TensorFormat.NUMPY,
+        TensorFormat.NUMPY,
+    ]
+
+    bf16_tensors = [torch.randn(4, 8, dtype=torch.bfloat16), torch.randn(2, 8, dtype=torch.bfloat16)]
+    bf16_batch = TensorBatch({"pixel_values": TensorList(bf16_tensors)})
+    bf16_state = bf16_batch.__getstate__()["batch_dict"]
+    assert [item["format"] for item in bf16_state["pixel_values"]["items"]] == [
+        TensorFormat.TORCH,
+        TensorFormat.TORCH,
+    ]
+    restored = pickle.loads(pickle.dumps(bf16_batch))
+    assert restored == bf16_batch
+
+
+def test_tensor_list_zero_copy_round_trips_padded_and_empty_rows(oob_round_trip):
+    """Both DP batch padding (row-0 clones) and microbatch zero-row padding survive read-only OOB round-trip."""
+    pv = TensorList([torch.randn(64, 16, dtype=torch.float32), torch.randn(32, 16, dtype=torch.float32)])
+    thw = TensorList([torch.ones((64, 3), dtype=torch.int64), torch.ones((32, 3), dtype=torch.int64)])
+    batch = TrainingInputBatch(
+        {
+            "sequences": torch.randint(0, 100, (2, 8)),
+            "attention_mask": torch.ones((2, 8), dtype=torch.long),
+            "pixel_values": pv,
+            "image_grid_thw": thw,
+        }
+    )
+    batch.metadata = {"response_length": 4}
+
+    # 1. DP batch padding duplicates row 0 for TensorList fields.
+    padded = pad_training_input_batch(batch, 2)
+    unpickled_dp, _, views_dp = oob_round_trip(padded, read_only=True)
+    assert len(unpickled_dp["pixel_values"]) == 4
+    assert torch.equal(unpickled_dp["pixel_values"][2], pv[0])
+    assert torch.equal(unpickled_dp["image_grid_thw"][3], thw[0])
+    assert unpickled_dp == padded
+    assert all(v.readonly for v in views_dp)
+
+    # 2. Microbatch padding appends zero-row tensors via append_tensor_list_padding.
+    zero_padded = TrainingInputBatch(
+        {
+            "sequences": torch.randint(0, 100, (4, 8)),
+            "pixel_values": append_tensor_list_padding("pixel_values", pv, 2),
+            "image_grid_thw": append_tensor_list_padding("image_grid_thw", thw, 2),
+        }
+    )
+    zero_padded.metadata = {"response_length": 4}
+    unpickled_mb, _, views_mb = oob_round_trip(zero_padded, read_only=True)
+    assert unpickled_mb["pixel_values"][2].shape == (0, 16)
+    assert unpickled_mb["pixel_values"][3].shape == (0, 16)
+    assert unpickled_mb["image_grid_thw"][2].shape == (0, 3)
+    assert unpickled_mb == zero_padded
+    assert all(v.readonly for v in views_mb)
+
+
+def test_tensor_list_zero_copy_readonly_direct_and_cat_autograd_numerics(oob_round_trip):
+    """Read-only plasma-backed pixel_values/image_grid_thw match writable inputs directly and via torch.cat."""
+    torch.manual_seed(0)
+    pv = TensorList([torch.randn(32, 16), torch.randn(16, 16), torch.empty((0, 16))])
+    thw = TensorList(
+        [
+            torch.ones((32, 3), dtype=torch.int64),
+            torch.ones((16, 3), dtype=torch.int64),
+            torch.empty((0, 3), dtype=torch.int64),
+        ]
+    )
+    batch = TrainingInputBatch({"sequences": torch.randint(0, 100, (3, 8)), "pixel_values": pv, "image_grid_thw": thw})
+    batch.metadata = {"response_length": 4}
+    unpickled, _, views = oob_round_trip(batch, read_only=True)
+    assert views[0].readonly
+    assert np.shares_memory(unpickled["pixel_values"][0].numpy(), np.frombuffer(views[0], dtype=np.float32))
+
+    def _run_step(b: TrainingInputBatch):
+        torch.manual_seed(42)
+        net = torch.nn.Sequential(torch.nn.Linear(16, 8), torch.nn.ReLU(), torch.nn.Linear(8, 4))
+        outs = []
+        for mb in b.chunk(1):
+            # Direct read from plasma-backed tensor without copying, plus torch.cat path used by workers.
+            pv_direct = mb["pixel_values"][0]
+            pv_cat = torch.cat(mb["pixel_values"].tensors, dim=0)
+            thw_cat = torch.cat(mb["image_grid_thw"].tensors, dim=0)
+            if pv_direct.shape[0] > 0:
+                outs.append(net(pv_direct) + net(pv_cat) + thw_cat.to(pv_cat.dtype).sum() * 0.0)
+        loss = torch.cat(outs, dim=0).sum()
+        loss.backward()
+        return loss.detach(), [p.grad.detach().clone() for p in net.parameters()]
+
+    ref_loss, ref_grads = _run_step(batch)
+    ro_loss, ro_grads = _run_step(unpickled)
+
+    assert torch.equal(ro_loss, ref_loss)
+    for g_ro, g_ref in zip(ro_grads, ref_grads):
+        assert torch.equal(g_ro, g_ref)
 
 
 # ── packed field padding ─────────────────────────────────────────────────────
