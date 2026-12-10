@@ -310,3 +310,204 @@ class TestStageChunksVariable:
         mb_loss = torch.cat([c["loss_mask"] for c in chunks_put], dim=0)
         assert torch.equal(mb_loss[:5], batch["loss_mask"][:5])
         assert torch.all(mb_loss[5:] == 0)
+
+
+class TestExecuteForwardPassMinibatchPadding:
+    """Verify per-minibatch forward strips DP pad rows and preserves alignment."""
+
+    @staticmethod
+    def _make_trainer(dispatch):
+        import types
+        from skyrl.train.trainer import RayPPOTrainer
+
+        trainer = object.__new__(RayPPOTrainer)
+        trainer.cfg = types.SimpleNamespace(
+            trainer=types.SimpleNamespace(recompute_old_logprobs_per_minibatch=True)
+        )
+        trainer.dispatch = dispatch
+        return trainer
+
+    @staticmethod
+    def _make_real_worker_dispatch(dp_size: int, dp_balance_tokens: bool, stored_chunks: list, value_fn):
+        """Build a real WorkerDispatch wired to MeshDispatch.stage_chunks and WorkerOutput.cat."""
+        import types
+        from skyrl.backends.skyrl_train.distributed.dispatch import ActorInfo, MeshRank, WorkerOutput
+        from skyrl.backends.skyrl_train.workers.worker_dispatch import WorkerDispatch
+
+        dispatch = object.__new__(WorkerDispatch)
+        dispatch.cfg = types.SimpleNamespace(trainer=types.SimpleNamespace(balance_dp_tokens=dp_balance_tokens))
+        actor_infos = [
+            ActorInfo(handle=types.SimpleNamespace(dp=i), rank=MeshRank(dp=i, sp=0, tp=0, pp=0, world_size=dp_size, dp_size=dp_size, pp_size=1))
+            for i in range(dp_size)
+        ]
+        dispatch._actor_groups = {"policy": types.SimpleNamespace(actor_infos=actor_infos), "critic": types.SimpleNamespace(actor_infos=actor_infos)}
+        dispatch._ensure_on_gpu = lambda *a, **k: None
+        dispatch.ensure_active_adapter = lambda *a, **k: None
+
+        def _dispatch_from_staged(infos, method, chunk_refs, **kwargs):
+            return [value_fn(stored_chunks[chunk_refs[ai.rank.dp]], ai.rank.dp) for ai in infos]
+
+        return dispatch, _dispatch_from_staged, WorkerOutput
+
+    @pytest.mark.parametrize("dp_balance_tokens", [False, True])
+    def test_non_divisible_minibatches_stay_aligned_with_tail_pad(self, dp_balance_tokens):
+        """Real WorkerDispatch.stage_data + forward_from_staged + WorkerOutput.cat stay aligned."""
+        from skyrl.backends.skyrl_train.training_batch import pad_training_input_batch
+
+        # 23 real step-wise samples split into 4 non-DP-divisible mini-batches [5, 6, 5, 7],
+        # plus 1 batch-tail DP pad row (23 -> 24, matching convert_to_training_input).
+        n_real, dp_size, resp_len = 23, 4, 3
+        boundaries = [(0, 5), (5, 11), (11, 16), (16, 23)]
+        real_lp = torch.arange(n_real * resp_len, dtype=torch.float32).reshape(n_real, resp_len)
+        attn = torch.zeros((n_real, 8), dtype=torch.long)
+        for i in range(n_real):
+            attn[i, : (i % 6) + 2] = 1
+        batch = TrainingInputBatch(
+            {
+                "sequences": torch.arange(n_real * 8, dtype=torch.long).reshape(n_real, 8),
+                "attention_mask": attn,
+                "rollout_logprobs": real_lp,
+                "loss_mask": torch.ones((n_real, resp_len), dtype=torch.float32),
+            }
+        )
+        batch = pad_training_input_batch(batch, (-n_real) % dp_size)
+        assert len(batch) == 24
+        assert batch.metadata["pad_size"] == 1
+
+        stored_chunks = []
+        dispatch, fake_dispatch_from_staged, WorkerOutput = self._make_real_worker_dispatch(
+            dp_size=dp_size,
+            dp_balance_tokens=dp_balance_tokens,
+            stored_chunks=stored_chunks,
+            value_fn=lambda chunk, _dp: WorkerOutput(
+                loss_fn_outputs=[{"logprobs": row.tolist()} for row in chunk["rollout_logprobs"]],
+                metrics={},
+            ),
+        )
+        trainer = self._make_trainer(dispatch)
+
+        with (
+            patch("skyrl.backends.skyrl_train.distributed.dispatch.ray") as mock_ray,
+            patch.object(MeshDispatch, "dispatch_from_staged", side_effect=fake_dispatch_from_staged),
+            patch("skyrl.backends.skyrl_train.workers.worker_dispatch.deadline.ray_get", side_effect=lambda refs, *a, **k: refs),
+        ):
+            mock_ray.put.side_effect = lambda x: (stored_chunks.append(x), len(stored_chunks) - 1)[1]
+            action_lp = trainer._execute_forward_pass("policy", batch, key="logprobs", mini_batch_boundaries=boundaries)
+
+        assert action_lp.shape == (len(batch), resp_len)
+        batch["action_log_probs"] = action_lp
+        active = batch["loss_mask"] > 0
+        assert torch.equal(batch["action_log_probs"][active], batch["rollout_logprobs"][active])
+        # Tail DP pad row clones row 0, matching pad_training_input_batch and full-batch forward.
+        assert torch.equal(action_lp[n_real:], action_lp[[0]])
+
+    def test_non_divisible_minibatches_divisible_total_no_tail_pad(self):
+        """Stripping still aligns when individual mini-batches are padded but total is DP-divisible."""
+        n_real, dp_size, resp_len = 24, 4, 2
+        boundaries = [(0, 5), (5, 11), (11, 16), (16, 24)]
+        expected_vals = torch.arange(n_real * resp_len, dtype=torch.float32).reshape(n_real, resp_len)
+        batch = TrainingInputBatch(
+            {
+                "sequences": torch.zeros((n_real, 4), dtype=torch.long),
+                "rollout_logprobs": expected_vals,
+                "loss_mask": torch.ones((n_real, resp_len), dtype=torch.float32),
+            }
+        )
+        batch.metadata = {"pad_size": 0}
+
+        stored_chunks = []
+        dispatch, fake_dispatch_from_staged, WorkerOutput = self._make_real_worker_dispatch(
+            dp_size=dp_size,
+            dp_balance_tokens=False,
+            stored_chunks=stored_chunks,
+            value_fn=lambda chunk, _dp: WorkerOutput(
+                loss_fn_outputs=[{"values": row.tolist()} for row in chunk["rollout_logprobs"]],
+                metrics={},
+            ),
+        )
+        trainer = self._make_trainer(dispatch)
+
+        with (
+            patch("skyrl.backends.skyrl_train.distributed.dispatch.ray") as mock_ray,
+            patch.object(MeshDispatch, "dispatch_from_staged", side_effect=fake_dispatch_from_staged),
+            patch("skyrl.backends.skyrl_train.workers.worker_dispatch.deadline.ray_get", side_effect=lambda refs, *a, **k: refs),
+        ):
+            mock_ray.put.side_effect = lambda x: (stored_chunks.append(x), len(stored_chunks) - 1)[1]
+            values = trainer._execute_forward_pass("critic", batch, key="values", mini_batch_boundaries=boundaries)
+
+        assert values.shape == (n_real, resp_len)
+        assert torch.equal(values, expected_vals)
+
+    def test_variable_length_outputs_across_minibatches_with_tail_pad(self):
+        """Tail padding inherits the uniform max response width and clones row 0."""
+        from skyrl.backends.skyrl_train.distributed.dispatch import WorkerOutput
+
+        boundaries = [(0, 2), (2, 5)]
+        rows_per_sample = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0], [13.0]]
+        batch = TrainingInputBatch({"sequences": torch.zeros((8, 4), dtype=torch.long)})
+        batch.metadata = {"pad_size": 3}
+
+        class _Dispatch:
+            def stage_data(self, model, data, mb_boundaries):
+                # Simulate dp_size=4 (4 ObjectRef slots per mini-batch -> padded_expected=4)
+                return [[f"r{i}" for i in range(4)] for _ in mb_boundaries]
+
+            def forward_from_staged(self, model, chunk_refs):
+                idx = 0 if len(self._calls) == 0 else 1
+                self._calls.append(idx)
+                s, e = boundaries[idx]
+                rows = rows_per_sample[s:e] + [[-999.0, -999.0] for _ in range(4 - (e - s))]
+                return WorkerOutput(loss_fn_outputs=[{"logprobs": r} for r in rows], metrics={})
+
+            def __init__(self):
+                self._calls = []
+
+        trainer = self._make_trainer(_Dispatch())
+        out = trainer._execute_forward_pass("policy", batch, key="logprobs", mini_batch_boundaries=boundaries)
+        assert out.shape == (8, 4)
+        assert out[0].tolist() == [1.0, 2.0, 0.0, 0.0]
+        assert out[2].tolist() == [5.0, 6.0, 7.0, 8.0]
+        assert out[4].tolist() == [13.0, 0.0, 0.0, 0.0]
+        for tail_idx in range(5, 8):
+            assert torch.equal(out[tail_idx], out[0])
+
+    @pytest.mark.parametrize("returned_count", [3, 12])
+    def test_wrong_worker_output_count_raises(self, returned_count):
+        """Both short and oversized/duplicated worker outputs fail loudly instead of silently slicing."""
+        from skyrl.backends.skyrl_train.distributed.dispatch import WorkerOutput
+
+        batch = TrainingInputBatch({"sequences": torch.zeros((8, 4), dtype=torch.long)})
+        batch.metadata = {"pad_size": 0}
+
+        class _Dispatch:
+            def stage_data(self, model, data, mb_boundaries):
+                # dp_size=4; mini-batch of 5 pads to 8
+                return [[0, 1, 2, 3] for _ in mb_boundaries]
+
+            def forward_from_staged(self, model, chunk_refs):
+                return WorkerOutput(loss_fn_outputs=[{"logprobs": [0.0]} for _ in range(returned_count)], metrics={})
+
+        trainer = self._make_trainer(_Dispatch())
+        with pytest.raises(RuntimeError, match="expected 8"):
+            trainer._execute_forward_pass("policy", batch, key="logprobs", mini_batch_boundaries=[(0, 5), (5, 8)])
+
+    @pytest.mark.parametrize(
+        "bad_boundaries, pad_size",
+        [
+            ([(1, 4), (4, 8)], 0),   # does not start at 0
+            ([(0, 3), (4, 8)], 0),   # gap
+            ([(0, 4), (4, 4)], 0),   # empty slice
+            ([(0, 4), (3, 8)], 0),   # overlap
+            ([(0, 9)], 0),           # exceeds expected_real
+            ([(0, 4)], 0),           # stops early (omits real rows 4..7)
+            ([(0, 4)], 1),           # stops early (expected_real=7, ends at 4)
+            ([(0, 8)], 1),           # includes tail pad row beyond expected_real=7
+        ],
+    )
+    def test_invalid_boundaries_raise(self, bad_boundaries, pad_size):
+        """Non-contiguous, empty, short, or out-of-bounds boundaries fail fast before dispatch."""
+        batch = TrainingInputBatch({"sequences": torch.zeros((8, 4), dtype=torch.long)})
+        batch.metadata = {"pad_size": pad_size}
+        trainer = self._make_trainer(dispatch=None)
+        with pytest.raises(ValueError, match="mini_batch_boundaries"):
+            trainer._execute_forward_pass("policy", batch, key="logprobs", mini_batch_boundaries=bad_boundaries)

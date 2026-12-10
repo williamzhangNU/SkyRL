@@ -1377,12 +1377,49 @@ class RayPPOTrainer:
             # serialization is amortized off the dispatch critical path across mini-batches. The
             # staged chunks use the same partition as `_execute_training_step`'s `stage_data`, so
             # the packing — and resulting logprobs/values — match what forward_backward recomputes.
+            pad_size = int((data_fwd_pass.metadata or {}).get("pad_size", 0))
+            if pad_size < 0 or pad_size >= len(data_fwd_pass):
+                raise ValueError(
+                    f"Invalid pad_size={pad_size} for data_fwd_pass of length {len(data_fwd_pass)}"
+                )
+            expected_real = len(data_fwd_pass) - pad_size
+            prev_end = 0
+            for start, end in mini_batch_boundaries:
+                if start != prev_end or end <= start or end > expected_real:
+                    raise ValueError(
+                        f"mini_batch_boundaries must form contiguous non-empty slices covering "
+                        f"[0, {expected_real}], got {mini_batch_boundaries}"
+                    )
+                prev_end = end
+            if prev_end != expected_real:
+                raise ValueError(
+                    f"mini_batch_boundaries must cover all {expected_real} real rows "
+                    f"(len={len(data_fwd_pass)}, pad_size={pad_size}), got end={prev_end}"
+                )
+
             all_chunk_refs = self.dispatch.stage_data(model, data_fwd_pass, mini_batch_boundaries)
             combined_outputs: List[Dict[str, Any]] = []
-            for chunk_refs in all_chunk_refs:
+            for chunk_refs, (start, end) in zip(all_chunk_refs, mini_batch_boundaries, strict=True):
                 mb_output = self.dispatch.forward_from_staged(model, chunk_refs)
-                combined_outputs.extend(mb_output.loss_fn_outputs)
-            return loss_fn_outputs_to_tensor(combined_outputs, key=key)
+                expected = end - start
+                dp_size = len(chunk_refs)
+                padded_expected = expected + (-expected) % dp_size if dp_size > 0 else expected
+                if len(mb_output.loss_fn_outputs) != padded_expected:
+                    raise RuntimeError(
+                        f"forward_from_staged returned {len(mb_output.loss_fn_outputs)} outputs for "
+                        f"mini-batch [{start}:{end}] (dp_size={dp_size}, expected {padded_expected})"
+                    )
+                # `stage_data` pads each mini-batch up to a multiple of `dp_size` and
+                # `WorkerOutput.cat` restores sample order, placing dummy rows at `[expected:]`.
+                combined_outputs.extend(mb_output.loss_fn_outputs[:expected])
+            result = loss_fn_outputs_to_tensor(combined_outputs, key=key)
+            # `mini_batch_boundaries` excludes the batch-tail DP padding added by
+            # `pad_training_input_batch` (which clones row 0 into tail rows with `loss_mask=0`);
+            # clone row 0's output into those tail rows to match full-batch `dispatch.forward`.
+            pad_tail = len(data_fwd_pass) - result.shape[0]
+            if pad_tail > 0:
+                result = torch.cat([result, result[[0] * pad_tail].clone()], dim=0)
+            return result
 
         output = self.dispatch.forward(model, data_fwd_pass)
         return loss_fn_outputs_to_tensor(output.loss_fn_outputs, key=key)
@@ -1446,7 +1483,10 @@ class RayPPOTrainer:
             fwd_keys.append("pixel_values")
         if training_input.get("image_grid_thw") is not None:
             fwd_keys.append("image_grid_thw")
-        data_fwd_pass = training_input.select(keys=fwd_keys, metadata_keys=["response_length"])
+        fwd_metadata_keys = ["response_length"]
+        if "pad_size" in (training_input.metadata or {}):
+            fwd_metadata_keys.append("pad_size")
+        data_fwd_pass = training_input.select(keys=fwd_keys, metadata_keys=fwd_metadata_keys)
 
         values = None
         base_log_probs = None
