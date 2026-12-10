@@ -46,6 +46,20 @@ _DEFAULT_START_PORT = 8801
 _RENDER_HOST = "127.0.0.1"
 
 
+def _parse_render_cli_args(parser: Any, model_path: str, port: int) -> Any:
+    """Parse vLLM render-server CLI args with device-side normalization disabled.
+
+    Keeps /v1/chat/completions/render pixel_values consistent with policy and
+    standalone vLLM servers (both produce CPU-normalized float32 tensors).
+    """
+    args = parser.parse_args(
+        ["--model", model_path, "--host", _RENDER_HOST, "--port", str(port), "--trust-remote-code"]
+    )
+    if hasattr(args, "mm_device_do_normalize"):
+        args.mm_device_do_normalize = False
+    return args
+
+
 def _run_render_server(model_path: str, port: int, log_file: Optional[str]) -> None:
     """Target for the render-server child process.
 
@@ -88,9 +102,7 @@ def _run_render_server(model_path: str, port: int, log_file: Optional[str]) -> N
         # except for the explicit cpu DeviceConfig, which the CLI hardcodes
         # to "auto" (platform inference).
         parser = make_arg_parser(FlexibleArgumentParser())
-        args = parser.parse_args(
-            ["--model", model_path, "--host", _RENDER_HOST, "--port", str(port), "--trust-remote-code"]
-        )
+        args = _parse_render_cli_args(parser, model_path, port)
 
         listen_address, sock = setup_server(args, reuse_port=False)
         engine_args = AsyncEngineArgs.from_cli_args(args)

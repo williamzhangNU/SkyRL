@@ -491,3 +491,138 @@ class TestGetPDCLIArgs:
         args = Namespace()
         with pytest.raises(ValueError, match="kv_transfer_config must be set when enable_pd=True"):
             get_pd_cli_args(args, role="decode")
+
+
+class TestMMDeviceDoNormalizeDefault:
+    """Tests for disabling vLLM mm_device_do_normalize by default across all SkyRL server CLI args."""
+
+    @staticmethod
+    def _install_fake_vllm(monkeypatch, *, include_mm_flag: bool):
+        import argparse
+        import sys
+        import types
+
+        class FakeParser(argparse.ArgumentParser):
+            pass
+
+        class FakeFrontendArgs:
+            @staticmethod
+            def add_cli_args(parser):
+                return parser
+
+        class FakeAsyncEngineArgs:
+            @staticmethod
+            def add_cli_args(parser):
+                parser.add_argument("--logprobs-mode", default=None)
+                if include_mm_flag:
+                    parser.add_argument(
+                        "--mm-device-do-normalize", action=argparse.BooleanOptionalAction, default=None
+                    )
+                return parser
+
+        class FakeWeightTransferConfig:
+            def __init__(self, backend):
+                self.backend = backend
+
+        vllm_mod = types.ModuleType("vllm")
+        vllm_mod.AsyncEngineArgs = FakeAsyncEngineArgs
+        vllm_config = types.ModuleType("vllm.config")
+        vllm_config.WeightTransferConfig = FakeWeightTransferConfig
+        vllm_ep = types.ModuleType("vllm.entrypoints")
+        vllm_ep_common = types.ModuleType("vllm.entrypoints.common")
+        vllm_ep_cli = types.ModuleType("vllm.entrypoints.common.cli_args")
+        vllm_ep_cli.FrontendArgs = FakeFrontendArgs
+        vllm_plat = types.ModuleType("vllm.platforms")
+        vllm_plat.current_platform = SimpleNamespace(device_type="cuda")
+        vllm_utils = types.ModuleType("vllm.utils")
+        vllm_argparse = types.ModuleType("vllm.utils.argparse_utils")
+        vllm_argparse.FlexibleArgumentParser = FakeParser
+
+        for name, mod in {
+            "vllm": vllm_mod,
+            "vllm.config": vllm_config,
+            "vllm.entrypoints": vllm_ep,
+            "vllm.entrypoints.common": vllm_ep_common,
+            "vllm.entrypoints.common.cli_args": vllm_ep_cli,
+            "vllm.platforms": vllm_plat,
+            "vllm.utils": vllm_utils,
+            "vllm.utils.argparse_utils": vllm_argparse,
+        }.items():
+            monkeypatch.setitem(sys.modules, name, mod)
+
+    def test_base_and_policy_and_frozen_disable_mm_device_do_normalize_and_allow_override(self, monkeypatch):
+        import skyrl.backends.skyrl_train.inference_servers.utils as inference_utils
+
+        self._install_fake_vllm(monkeypatch, include_mm_flag=True)
+        monkeypatch.setattr(inference_utils, "register_receive_engines", lambda: None)
+
+        cfg = SkyRLTrainConfig()
+        policy_args = build_vllm_cli_args(cfg)
+        assert policy_args.mm_device_do_normalize is False
+
+        frozen_args = build_frozen_vllm_cli_args("Qwen/Qwen3.5-4B", cfg.generator.inference_engine, seed=7)
+        assert frozen_args.mm_device_do_normalize is False
+
+        cfg_override = SkyRLTrainConfig()
+        cfg_override.generator.inference_engine.engine_init_kwargs = {"mm_device_do_normalize": True}
+        overridden_policy = build_vllm_cli_args(cfg_override)
+        assert overridden_policy.mm_device_do_normalize is True
+
+        overridden_frozen = build_frozen_vllm_cli_args(
+            "Qwen/Qwen3.5-4B", cfg_override.generator.inference_engine, seed=7
+        )
+        assert overridden_frozen.mm_device_do_normalize is True
+
+    def test_base_skips_mm_device_do_normalize_when_vllm_parser_lacks_flag(self, monkeypatch):
+        import skyrl.backends.skyrl_train.inference_servers.utils as inference_utils
+
+        self._install_fake_vllm(monkeypatch, include_mm_flag=False)
+        monkeypatch.setattr(inference_utils, "register_receive_engines", lambda: None)
+
+        args = build_vllm_cli_args(SkyRLTrainConfig())
+        assert not hasattr(args, "mm_device_do_normalize")
+
+    def test_render_server_cli_args_disables_mm_device_do_normalize_when_supported(self):
+        import argparse
+
+        from skyrl.backends.skyrl_train.inference_servers.render_server import _parse_render_cli_args
+
+        for include_flag in (True, False):
+            parser = argparse.ArgumentParser()
+            parser.add_argument("--model")
+            parser.add_argument("--host")
+            parser.add_argument("--port")
+            parser.add_argument("--trust-remote-code", action="store_true")
+            if include_flag:
+                parser.add_argument("--mm-device-do-normalize", action=argparse.BooleanOptionalAction, default=None)
+            args = _parse_render_cli_args(parser, "Qwen/Qwen3.5-4B", 8801)
+            if include_flag:
+                assert args.mm_device_do_normalize is False
+            else:
+                assert not hasattr(args, "mm_device_do_normalize")
+
+    @pytest.mark.vllm
+    def test_real_vllm_disables_mm_device_do_normalize_by_default_and_allows_override(self):
+        from vllm.entrypoints.common.cli_args import make_arg_parser
+        from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+        from skyrl.backends.skyrl_train.inference_servers.render_server import _parse_render_cli_args
+        from skyrl.backends.skyrl_train.inference_servers.vllm_server_actor import _build_standalone_cli_args
+
+        cfg = SkyRLTrainConfig()
+        policy_args = build_vllm_cli_args(cfg)
+        frozen_args = build_frozen_vllm_cli_args("Qwen/Qwen3.5-4B", cfg.generator.inference_engine, seed=7)
+        standalone_args = _build_standalone_cli_args([])
+        render_args = _parse_render_cli_args(make_arg_parser(FlexibleArgumentParser()), "Qwen/Qwen3.5-4B", 8801)
+
+        assert hasattr(policy_args, "mm_device_do_normalize")
+        assert policy_args.mm_device_do_normalize is False
+        assert frozen_args.mm_device_do_normalize is False
+        assert standalone_args.mm_device_do_normalize is False
+        assert render_args.mm_device_do_normalize is False
+
+        cfg_override = SkyRLTrainConfig()
+        cfg_override.generator.inference_engine.engine_init_kwargs = {"mm_device_do_normalize": True}
+        assert build_vllm_cli_args(cfg_override).mm_device_do_normalize is True
+        assert _build_standalone_cli_args(["--mm-device-do-normalize"]).mm_device_do_normalize is True
+        assert _build_standalone_cli_args(["--no-mm-device-do-normalize"]).mm_device_do_normalize is False

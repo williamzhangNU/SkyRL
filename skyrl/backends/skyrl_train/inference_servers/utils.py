@@ -263,6 +263,16 @@ def _base_vllm_cli_args(model_path: str, ie_cfg: InferenceEngineConfig, seed: in
         # Other values from engine kwargs are rejected by _validate_logprobs_mode.
         logprobs_mode=VLLM_LOGPROBS_MODE,
     )
+    # SkyRL token-mode multimodal (skycap) preprocesses images with HF AutoProcessor
+    # (do_rescale=True, do_normalize=True) and passes already-normalized float32 tensors
+    # in [-1, 1]. vLLM >=0.33 auto-enables mm_device_do_normalize for models with
+    # supports_mm_device_do_normalize=True (e.g. Qwen3-VL / Qwen3.5-VL), applying GPU
+    # FusedMMInputNorm ((x / 255 - mean) / std) a second time and collapsing [-1, 1]
+    # inputs to ~-1.0 (pure black). Disable by default when the parser exposes the flag;
+    # callers can still override via engine_init_kwargs.
+    if hasattr(args, "mm_device_do_normalize"):
+        overrides["mm_device_do_normalize"] = False
+
     for key, value in overrides.items():
         setattr(args, key, value)
 

@@ -800,6 +800,9 @@ def _build_standalone_cli_args(argv: Optional[List[str]] = None) -> Namespace:
     parser = _AsyncEngineArgs.add_cli_args(parser)
     # Matches build_vllm_cli_args: logprobs are computed from the sampling distribution.
     parser.set_defaults(logprobs_mode=VLLM_LOGPROBS_MODE)
+    # Matches build_vllm_cli_args: avoid double-normalizing skycap's pre-normalized float32 vision tensors.
+    if any(action.dest == "mm_device_do_normalize" for action in parser._actions):
+        parser.set_defaults(mm_device_do_normalize=False)
     args = parser.parse_args(argv)
     if args.logprobs_mode != VLLM_LOGPROBS_MODE:
         parser.error(f"--logprobs-mode must be {VLLM_LOGPROBS_MODE!r}, got {args.logprobs_mode!r}.")
