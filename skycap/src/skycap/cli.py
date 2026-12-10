@@ -69,6 +69,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     tokens.add_argument("--renderer-pool-size", type=int, default=8)
     tokens.add_argument(
+        "--renderer",
+        default=None,
+        help="explicit renderers name (e.g. 'qwen3.5', 'qwen3-vl', 'gemma4', 'auto'); needed for local fine-tuned checkpoints",
+    )
+    tokens.add_argument(
         "--processor-kwargs",
         type=json.loads,
         default=None,
@@ -154,6 +159,7 @@ def build_server(args: argparse.Namespace) -> CaptureServer:
         api_key=os.environ.get(args.upstream_api_key_env),
         tokenizer=args.tokenizer,
         renderer_pool_size=args.renderer_pool_size,
+        renderer_name=args.renderer,
         processor_kwargs=args.processor_kwargs,
         model=args.model,
         max_model_len=args.max_model_len,

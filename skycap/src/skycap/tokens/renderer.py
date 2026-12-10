@@ -201,20 +201,29 @@ class RenderersRenderer:
         *,
         size: int = 8,
         thinking_retention: str = "all",
+        renderer_name: str | None = None,
         chat_template_kwargs: Mapping[str, Any] | None = None,
         processor_kwargs: Mapping[str, Any] | None = None,
         encoded_cache_size: int | None = None,
     ) -> None:
-        from renderers import AutoRendererConfig, create_renderer
+        from renderers import AutoRendererConfig, config_from_name, create_renderer
         from renderers.base import is_multimodal, load_tokenizer
 
         self.name = tokenizer
 
         def build() -> tuple[Any, Any]:
             loaded = load_tokenizer(tokenizer)
+            if renderer_name is None or renderer_name == "auto":
+                cfg = AutoRendererConfig(thinking_retention=thinking_retention)
+            else:
+                resolved = config_from_name(renderer_name)
+                if resolved is None:
+                    cfg = AutoRendererConfig(thinking_retention=thinking_retention)
+                else:
+                    cfg = resolved.model_copy(update={"thinking_retention": thinking_retention})
             renderer = create_renderer(
                 loaded,
-                AutoRendererConfig(thinking_retention=thinking_retention),
+                cfg,
                 chat_template_kwargs=chat_template_kwargs,
             )
             if processor_kwargs:

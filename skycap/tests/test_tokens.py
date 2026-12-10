@@ -866,3 +866,30 @@ def test_renderers_encoded_cache_default_and_env_override(monkeypatch: pytest.Mo
         monkeypatch.setenv("SKYCAP_ENCODED_CACHE", bad)
         with pytest.raises(ValueError, match="SKYCAP_ENCODED_CACHE"):
             _encoded_cache_size(RenderersRenderer.ENCODED_CACHE)
+
+
+def test_renderer_name_forwarded_by_service_and_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    import skycap.cli as cli_mod
+    import skycap.service as svc_mod
+    import skycap.tokens.renderer as ren_mod
+
+    seen: list[dict[str, Any]] = []
+
+    class _FakeRenderer:
+        def __init__(self, tokenizer: str, **kw: Any) -> None:
+            seen.append({"tokenizer": tokenizer, **kw})
+
+    monkeypatch.setattr(ren_mod, "RenderersRenderer", _FakeRenderer)
+    svc_mod.build_backend("http://upstream", mode="tokens", tokenizer="/local/ckpt", renderer_name="qwen3.5")
+    assert seen[-1]["renderer_name"] == "qwen3.5"
+
+    svc_mod.CaptureService("http://upstream", mode="tokens", tokenizer="/local/ckpt2", renderer_name="qwen3")
+    assert seen[-1]["renderer_name"] == "qwen3"
+
+    args = cli_mod.build_parser().parse_args(
+        ["serve", "--mode", "tokens", "--upstream-url", "http://upstream", "--tokenizer", "/local/ckpt3",
+         "--renderer", "gemma4"]
+    )
+    assert args.renderer == "gemma4"
+    cli_mod.build_server(args)
+    assert seen[-1]["renderer_name"] == "gemma4"
