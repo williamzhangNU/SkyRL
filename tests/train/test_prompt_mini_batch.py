@@ -511,3 +511,317 @@ class TestExecuteForwardPassMinibatchPadding:
         trainer = self._make_trainer(dispatch=None)
         with pytest.raises(ValueError, match="mini_batch_boundaries"):
             trainer._execute_forward_pass("policy", batch, key="logprobs", mini_batch_boundaries=bad_boundaries)
+
+
+class TestTailPadIsolation:
+    """Verify batch-tail DP padding (pad_size) cannot perturb advantages, KL metrics, or normalization."""
+
+    @staticmethod
+    def _make_trainer(*, step_wise: bool = True, adv_estimator: str = "grpo", batch_norm: bool = False):
+        import types
+
+        from skyrl.train.trainer import RayPPOTrainer
+
+        trainer = object.__new__(RayPPOTrainer)
+        trainer.cfg = types.SimpleNamespace(
+            generator=types.SimpleNamespace(step_wise_trajectories=step_wise),
+            trainer=types.SimpleNamespace(
+                micro_train_batch_size_per_gpu=1,
+                algorithm=types.SimpleNamespace(
+                    advantage_estimator=adv_estimator,
+                    gamma=1.0,
+                    lambd=1.0,
+                    grpo_norm_by_std=True,
+                    advantage_batch_normalize=batch_norm,
+                    loss_reduction="token_mean",
+                    max_seq_len=None,
+                    kl_estimator_type="k1",
+                    kl_loss_coef=0.1,
+                ),
+            ),
+        )
+        trainer.reward_kl_controller = None
+        trainer.all_metrics = {}
+        return trainer
+
+    @staticmethod
+    def _make_gae_batch(pad_size: int):
+        from skyrl.backends.skyrl_train.training_batch import pad_training_input_batch
+
+        rewards = torch.tensor(
+            [
+                [0.0, 0.0, 0.0, 4.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, -2.0],
+            ],
+            dtype=torch.float32,
+        )
+        values = torch.tensor(
+            [
+                [0.5, 0.5, 0.5, 0.5],
+                [0.2, 0.2, 0.2, 0.0],
+                [-0.3, -0.3, -0.3, -0.3],
+            ],
+            dtype=torch.float32,
+        )
+        response_mask = torch.tensor(
+            [
+                [1, 1, 1, 1],
+                [1, 1, 1, 0],
+                [1, 1, 1, 1],
+            ],
+            dtype=torch.float32,
+        )
+        batch = TrainingInputBatch(
+            {
+                "sequences": torch.arange(3 * 6, dtype=torch.long).reshape(3, 6),
+                "attention_mask": torch.ones((3, 6), dtype=torch.long),
+                "rewards": rewards,
+                "values": values,
+                "response_mask": response_mask,
+                "loss_mask": response_mask.clone(),
+                "action_log_probs": torch.full((3, 4), -1.0),
+                "base_action_log_probs": torch.full((3, 4), -1.2),
+            }
+        )
+        batch.metadata = {
+            "uids": ["p0", "p1", "p2"],
+            "avg_response_length": 3.67,
+        }
+        return pad_training_input_batch(batch, pad_size)
+
+    @staticmethod
+    def _make_stepwise_batch(pad_size: int):
+        from skyrl.backends.skyrl_train.training_batch import pad_training_input_batch
+
+        rewards = torch.zeros((5, 4), dtype=torch.float32)
+        rewards[1, 3] = 1.0
+        rewards[4, 2] = 0.0
+        response_mask = torch.tensor(
+            [
+                [1, 1, 0, 0],
+                [1, 1, 1, 1],
+                [1, 0, 0, 0],
+                [1, 1, 0, 0],
+                [1, 1, 1, 0],
+            ],
+            dtype=torch.float32,
+        )
+        batch = TrainingInputBatch(
+            {
+                "sequences": torch.arange(5 * 6, dtype=torch.long).reshape(5, 6),
+                "attention_mask": torch.ones((5, 6), dtype=torch.long),
+                "rewards": rewards,
+                "response_mask": response_mask,
+                "loss_mask": response_mask.clone(),
+                "action_log_probs": torch.full((5, 4), -1.0),
+                "base_action_log_probs": torch.full((5, 4), -1.2),
+                "values": None,
+            }
+        )
+        batch.metadata = {
+            "uids": ["p0"] * 5,
+            "is_last_step": [False, True, False, False, True],
+            "avg_response_length": 2.4,
+        }
+        return pad_training_input_batch(batch, pad_size)
+
+    def test_real_batch_size_validation(self):
+        from skyrl.backends.skyrl_train.training_batch import real_batch_size
+
+        batch = self._make_gae_batch(pad_size=2)
+        assert real_batch_size(batch) == 3
+        batch.metadata["pad_size"] = 0
+        assert real_batch_size(batch) == 5
+        batch.metadata["pad_size"] = -1
+        with pytest.raises(ValueError, match="Invalid pad_size"):
+            real_batch_size(batch)
+        batch.metadata["pad_size"] = 5
+        with pytest.raises(ValueError, match="Invalid pad_size"):
+            real_batch_size(batch)
+        empty = TrainingInputBatch({"sequences": torch.empty((0, 4), dtype=torch.long)})
+        empty.metadata = {"pad_size": 0}
+        with pytest.raises(ValueError, match="Invalid pad_size"):
+            real_batch_size(empty)
+
+    def test_non_stepwise_gae_advantages_and_batch_norm_invariant_to_tail_pad(self):
+        """GAE with non-zero values cloned into tail pad rows must not leak into real advantages or batch norm."""
+        unpadded = self._make_gae_batch(pad_size=0)
+        padded = self._make_gae_batch(pad_size=3)
+
+        t_unp = self._make_trainer(step_wise=False, adv_estimator="gae", batch_norm=True)
+        t_pad = self._make_trainer(step_wise=False, adv_estimator="gae", batch_norm=True)
+
+        t_unp.compute_advantages_and_returns(unpadded)
+        t_pad.compute_advantages_and_returns(padded)
+        assert torch.allclose(padded["advantages"][:3], unpadded["advantages"])
+        assert torch.allclose(padded["returns"][:3], unpadded["returns"])
+        assert torch.all(padded["advantages"][3:] == 0.0)
+        assert torch.all(padded["returns"][3:] == 0.0)
+
+        t_unp._normalize_advantages(unpadded, mini_batch_boundaries=[(0, 3)])
+        t_pad._normalize_advantages(padded, mini_batch_boundaries=[(0, 3)])
+        assert torch.allclose(padded["advantages"][:3], unpadded["advantages"], atol=1e-6)
+        assert torch.all(padded["advantages"][3:] == 0.0)
+
+    def test_stepwise_advantages_and_batch_norm_invariant_to_tail_pad(self):
+        unpadded = self._make_stepwise_batch(pad_size=0)
+        padded = self._make_stepwise_batch(pad_size=3)
+
+        t_unp = self._make_trainer(step_wise=True, adv_estimator="grpo", batch_norm=True)
+        t_pad = self._make_trainer(step_wise=True, adv_estimator="grpo", batch_norm=True)
+
+        t_unp.compute_advantages_and_returns(unpadded)
+        t_pad.compute_advantages_and_returns(padded)
+        assert torch.allclose(padded["advantages"][:5], unpadded["advantages"])
+        assert torch.allclose(padded["returns"][:5], unpadded["returns"])
+        assert torch.all(padded["advantages"][5:] == 0.0)
+        assert torch.all(padded["returns"][5:] == 0.0)
+
+        t_unp._normalize_advantages(unpadded, mini_batch_boundaries=[(0, 5)])
+        t_pad._normalize_advantages(padded, mini_batch_boundaries=[(0, 5)])
+        assert torch.allclose(padded["advantages"][:5], unpadded["advantages"], atol=1e-6)
+        assert torch.all(padded["advantages"][5:] == 0.0)
+
+    def test_apply_reward_kl_penalty_excludes_tail_pad(self):
+        unpadded = self._make_stepwise_batch(pad_size=0)
+        padded = self._make_stepwise_batch(pad_size=3)
+        padded["action_log_probs"][5:] = 50.0
+        padded["base_action_log_probs"][5:] = -50.0
+
+        seen_steps: list[int] = []
+
+        class _Controller:
+            value = 0.1
+
+            def update(self, *, current, n_steps):
+                seen_steps.append(n_steps)
+
+        t_unp = self._make_trainer(step_wise=True)
+        t_pad = self._make_trainer(step_wise=True)
+        t_pad.reward_kl_controller = _Controller()
+        t_unp.apply_reward_kl_penalty(unpadded)
+        t_pad.apply_reward_kl_penalty(padded)
+
+        assert t_pad.all_metrics["loss/avg_kl"] == pytest.approx(t_unp.all_metrics["loss/avg_kl"])
+        assert t_pad.all_metrics["loss/avg_kl_max"] == pytest.approx(t_unp.all_metrics["loss/avg_kl_max"])
+        assert seen_steps == [5]
+
+    def test_batch_norm_handles_all_zero_response_mask(self):
+        """All-zero response_mask on real rows must yield finite zeros without 1e4 amplification or NaN."""
+        batch = self._make_gae_batch(pad_size=2)
+        batch["response_mask"][:3] = 0.0
+        batch["loss_mask"][:3] = 0.0
+        batch["advantages"] = torch.ones((5, 4), dtype=torch.float32)
+
+        trainer = self._make_trainer(step_wise=False, batch_norm=True)
+        trainer._normalize_advantages(batch, mini_batch_boundaries=[(0, 3)])
+        assert torch.isfinite(batch["advantages"]).all()
+        assert torch.all(batch["advantages"] == 0.0)
+
+    def test_batch_norm_with_multiturn_loss_mask_subset_of_response_mask(self):
+        """In multi-turn trajectories, loss_mask is a subset of response_mask; normalization keeps all
+        loss_mask=1 tokens normalized, keeps left-padded response_mask=0 slots at 0, and is invariant to pad_size."""
+        unpadded = self._make_gae_batch(pad_size=0)
+        padded = self._make_gae_batch(pad_size=2)
+        # Simulate env observation tokens with response_mask=1, loss_mask=0 on column 0.
+        for b in (unpadded, padded):
+            b["loss_mask"][:3, 0] = 0.0
+
+        t_unp = self._make_trainer(step_wise=False, adv_estimator="gae", batch_norm=True)
+        t_pad = self._make_trainer(step_wise=False, adv_estimator="gae", batch_norm=True)
+        t_unp.compute_advantages_and_returns(unpadded)
+        t_pad.compute_advantages_and_returns(padded)
+        t_unp._normalize_advantages(unpadded, mini_batch_boundaries=[(0, 3)])
+        t_pad._normalize_advantages(padded, mini_batch_boundaries=[(0, 3)])
+
+        assert torch.allclose(padded["advantages"][:3], unpadded["advantages"], atol=1e-6)
+        assert torch.all(padded["advantages"][3:] == 0.0)
+        # Non-response padded position (row 1, col 3 has response_mask=0) stays 0.
+        assert padded["advantages"][1, 3].item() == 0.0
+        # Active assistant token positions (loss_mask=1) are non-zero normalized values.
+        assert padded["advantages"][:3][unpadded["loss_mask"].bool()].abs().sum().item() > 0.0
+
+    def test_throughput_metric_excludes_tail_pad_and_skips_empty_stats(self, monkeypatch):
+        """trainer/tokens_per_second_per_gpu uses seqlen_stats (excluding pad_size rows) and omits
+        the metric instead of logging 0.0 when seqlen_stats returns None."""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+
+        from skyrl.train.trainer import RayPPOTrainer
+        from skyrl.train.utils.mfu import seqlen_stats
+
+        unpadded = self._make_gae_batch(pad_size=0)
+        padded = self._make_gae_batch(pad_size=3)
+        assert seqlen_stats(padded).seqlen_sum == seqlen_stats(unpadded).seqlen_sum == 18
+
+        from tests.train.test_rl_callbacks import DummyDataset, _build_test_cfg
+
+        def _run_one_step(batch_obj):
+            cfg = _build_test_cfg()
+            cfg.trainer.epochs = 1
+            cfg.trainer.eval_interval = 0
+            cfg.trainer.ckpt_interval = -1
+            cfg.trainer.hf_save_interval = -1
+
+            tokenizer = MagicMock()
+            tokenizer.pad_token_id = 0
+            tokenizer.eos_token_id = 2
+
+            trainer = RayPPOTrainer(
+                cfg=cfg,
+                tracker=MagicMock(),
+                tokenizer=tokenizer,
+                train_dataset=DummyDataset(size=2),
+                eval_dataset=DummyDataset(size=2),
+                inference_engine_client=None,
+                generator=MagicMock(),
+            )
+            dispatch_mock = MagicMock()
+            dispatch_mock.save_weights_for_sampler = AsyncMock(return_value=None)
+            dispatch_mock.get_lcm_dp_size = MagicMock(return_value=1)
+            dispatch_mock.get_timing_metrics = MagicMock(return_value={})
+            trainer.dispatch = dispatch_mock
+            trainer._num_training_gpus = 2
+
+            logged: list[dict] = []
+            trainer.tracker.log = lambda payload, **_kw: logged.append(dict(payload))
+
+            def _fake_train(batch):
+                trainer.all_timings["train_critic_and_policy"] = 3.0
+                return {"policy_loss": 0.1}
+
+            monkeypatch.setattr(trainer, "init_weight_sync_state", lambda: None)
+            monkeypatch.setattr(
+                trainer,
+                "generate",
+                AsyncMock(return_value={"rollout_metrics": None, "response_ids": [[1]], "rewards": [0.0]}),
+            )
+            monkeypatch.setattr(trainer, "postprocess_generator_output", lambda gen_out, uids: (gen_out, uids))
+            monkeypatch.setattr(trainer, "convert_to_training_input", lambda *_a, **_kw: batch_obj)
+            monkeypatch.setattr(trainer, "fwd_logprobs_values_reward", lambda b: b)
+            monkeypatch.setattr(trainer, "compute_advantages_and_returns", lambda b: b)
+            monkeypatch.setattr(trainer, "train_critic_and_policy", _fake_train)
+            monkeypatch.setattr(
+                "skyrl.train.trainer.prepare_generator_input",
+                lambda *_a, **_kw: ({"prompts": [[{"role": "user", "content": "q"}]]}, ["uid-0"]),
+            )
+            asyncio.run(trainer.train())
+            return logged[-1]
+
+        log_unp = _run_one_step(unpadded)
+        log_pad = _run_one_step(padded)
+        unp_tokens = log_unp["trainer/tokens_per_second_per_gpu"] * log_unp["timing/train_critic_and_policy"] * 2
+        pad_tokens = log_pad["trainer/tokens_per_second_per_gpu"] * log_pad["timing/train_critic_and_policy"] * 2
+        assert unp_tokens == pytest.approx(18.0)
+        assert pad_tokens == pytest.approx(18.0)
+
+        no_mask = TrainingInputBatch(
+            {
+                "sequences": torch.ones((2, 4), dtype=torch.long),
+                "rewards": torch.zeros((2, 2), dtype=torch.float32),
+            }
+        )
+        no_mask.metadata = {"uids": ["u0", "u1"], "pad_size": 0}
+        log_empty = _run_one_step(no_mask)
+        assert "trainer/tokens_per_second_per_gpu" not in log_empty

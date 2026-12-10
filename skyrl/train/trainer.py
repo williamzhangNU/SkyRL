@@ -30,6 +30,7 @@ from skyrl.backends.skyrl_train.training_batch import (
     TensorList,
     TrainingInputBatch,
     pad_training_input_batch,
+    real_batch_size,
 )
 from skyrl.backends.skyrl_train.utils import ppo_utils
 from skyrl.backends.skyrl_train.utils.io import io
@@ -83,7 +84,7 @@ from skyrl.train.utils.callbacks import (
     TrainingCallback,
     TrainingControl,
 )
-from skyrl.train.utils.mfu import MFUTracker, mfu_support
+from skyrl.train.utils.mfu import MFUTracker, mfu_support, seqlen_stats
 from skyrl.train.utils.ray_gpu_monitor import RayGpuMonitor
 from skyrl.train.utils.tracking import Tracking
 from skyrl.train.utils.trainer_utils import (
@@ -549,11 +550,12 @@ class RayPPOTrainer:
                     logger.info(status)
                     # Throughput metrics
                     train_time = self.all_timings.get("train_critic_and_policy", 0.0)
-                    if train_time > 0 and training_input.get("attention_mask") is not None:
-                        total_tokens = int(training_input["attention_mask"].sum().item())
-                        self.all_metrics["trainer/tokens_per_second_per_gpu"] = total_tokens / (
-                            train_time * self._num_training_gpus
-                        )
+                    if train_time > 0:
+                        stats = seqlen_stats(training_input)
+                        if stats is not None:
+                            self.all_metrics["trainer/tokens_per_second_per_gpu"] = stats.seqlen_sum / (
+                                train_time * self._num_training_gpus
+                            )
                     self.all_metrics.update(self.policy_mfu_metrics(training_input))
                     # log epoch info
                     self.all_metrics.update(
@@ -1251,11 +1253,16 @@ class RayPPOTrainer:
             - `["returns"]`: Float[torch.Tensor, "batch_size response_len"]
         """
         token_level_rewards = data["rewards"]
+        real_len = real_batch_size(data)
+        pad_size = len(token_level_rewards) - real_len
+        real_rewards = token_level_rewards[:real_len]
+        real_response_mask = data["response_mask"][:real_len]
+        real_uids = data.metadata["uids"][:real_len]
+        real_values = data["values"][:real_len] if data["values"] is not None else None
 
         if self.cfg.generator.step_wise_trajectories:
-            is_last_step = torch.tensor(data.metadata["is_last_step"], dtype=torch.bool)
-            index = np.array(data.metadata["uids"])
-            values = data["values"]
+            is_last_step = torch.tensor(data.metadata["is_last_step"][:real_len], dtype=torch.bool)
+            index = np.array(real_uids)
             # Step-wise only supports outcome-based estimators (GRPO, RLOO, MAXRL); ensured by `validate_cfg`.
             # We use the last step of each trajectory to compute advantages and broadcast them to
             # all steps of that trajectory, so we ignore per-step rewards in step-wise training.
@@ -1269,13 +1276,13 @@ class RayPPOTrainer:
             #       (batch_size, response_len):        broadcast to every step of the owning trajectory
             #   response_mask_float,
             #       (batch_size, response_len):        per-step response mask
-            last_step_response_mask = data["response_mask"][is_last_step]
+            last_step_response_mask = real_response_mask[is_last_step]
             last_step_advantages, last_step_returns = ppo_utils.compute_advantages_and_returns(
-                token_level_rewards=token_level_rewards[is_last_step],
+                token_level_rewards=real_rewards[is_last_step],
                 response_mask=torch.ones_like(last_step_response_mask, dtype=torch.float),
                 index=index[is_last_step.cpu().numpy()],
                 adv_estimator=self.cfg.trainer.algorithm.advantage_estimator,
-                values=values[is_last_step] if values is not None else None,
+                values=real_values[is_last_step] if real_values is not None else None,
                 config=self.cfg.trainer.algorithm,
                 gamma=self.cfg.trainer.algorithm.gamma,
                 lambd=self.cfg.trainer.algorithm.lambd,
@@ -1288,31 +1295,35 @@ class RayPPOTrainer:
             assert num_traj == len(
                 last_step_advantages
             ), f"num_traj {num_traj} doesn't match the number of trajectories as given by `is_last_step` {len(last_step_advantages)}. The `is_last_step` tensor is likely malformed"
-            response_mask_float = data["response_mask"].to(last_step_advantages.dtype)
+            response_mask_float = real_response_mask.to(last_step_advantages.dtype)
             advantages = last_step_advantages[traj_ids] * response_mask_float
             returns = last_step_returns[traj_ids] * response_mask_float
         else:
             advantages, returns = ppo_utils.compute_advantages_and_returns(
-                token_level_rewards=token_level_rewards,
-                response_mask=data["response_mask"],
-                index=data.metadata["uids"],
+                token_level_rewards=real_rewards,
+                response_mask=real_response_mask,
+                index=real_uids,
                 adv_estimator=self.cfg.trainer.algorithm.advantage_estimator,
                 config=self.cfg.trainer.algorithm,
-                values=data["values"],
+                values=real_values,
                 gamma=self.cfg.trainer.algorithm.gamma,
                 lambd=self.cfg.trainer.algorithm.lambd,
                 grpo_norm_by_std=self.cfg.trainer.algorithm.grpo_norm_by_std,
             )
+        if pad_size > 0:
+            def _pad_tail_zeros(t: torch.Tensor) -> torch.Tensor:
+                full = torch.zeros((len(data), *t.shape[1:]), dtype=t.dtype, device=t.device)
+                full[:real_len] = t
+                return full
+
+            advantages = _pad_tail_zeros(advantages)
+            returns = _pad_tail_zeros(returns)
         data["returns"] = returns
         data["advantages"] = advantages
 
-        # remove padding while calculating metrics
-        pad_size = data.metadata.get("pad_size", 0)
-        num_samples = len(token_level_rewards)
-
-        return_sums = token_level_rewards.sum(dim=-1)[: num_samples - pad_size]
+        return_sums = real_rewards.sum(dim=-1)
         if self.cfg.generator.step_wise_trajectories:
-            avg_rewards: float = return_sums[is_last_step[: num_samples - pad_size]].mean().item()
+            avg_rewards: float = return_sums[is_last_step].mean().item()
         else:
             avg_rewards: float = return_sums.mean().item()
 
@@ -1320,7 +1331,7 @@ class RayPPOTrainer:
         data = data.to("cpu")
 
         valid_advantages = torch.masked_select(
-            data["advantages"][: num_samples - pad_size, ...], data["response_mask"][: num_samples - pad_size].bool()
+            data["advantages"][:real_len, ...], data["response_mask"][:real_len].bool()
         )
         avg_advantages: float = valid_advantages.mean().item()
         avg_advantages_abs: float = valid_advantages.abs().mean().item()
@@ -1379,12 +1390,8 @@ class RayPPOTrainer:
             # serialization is amortized off the dispatch critical path across mini-batches. The
             # staged chunks use the same partition as `_execute_training_step`'s `stage_data`, so
             # the packing — and resulting logprobs/values — match what forward_backward recomputes.
-            pad_size = int((data_fwd_pass.metadata or {}).get("pad_size", 0))
-            if pad_size < 0 or pad_size >= len(data_fwd_pass):
-                raise ValueError(
-                    f"Invalid pad_size={pad_size} for data_fwd_pass of length {len(data_fwd_pass)}"
-                )
-            expected_real = len(data_fwd_pass) - pad_size
+            expected_real = real_batch_size(data_fwd_pass)
+            pad_size = len(data_fwd_pass) - expected_real
             prev_end = 0
             for start, end in mini_batch_boundaries:
                 if start != prev_end or end <= start or end > expected_real:
@@ -1580,8 +1587,11 @@ class RayPPOTrainer:
                 loss_mask=loss_masks_all,
                 kl_estimator_type=self.cfg.trainer.algorithm.kl_estimator_type,
             )
-        kl_max: Float[torch.Tensor, "batch_size"] = torch.max(kl.abs(), dim=-1)[0]  # noqa: F821
-        kl_mean: Float[torch.Tensor, "batch_size"] = masked_mean(kl, loss_masks_all, dim=-1)  # noqa: F821
+        real_len = real_batch_size(data)
+        kl_real = kl[:real_len]
+        loss_masks_real = loss_masks_all[:real_len]
+        kl_max: Float[torch.Tensor, "batch_size"] = torch.max(kl_real.abs(), dim=-1)[0]  # noqa: F821
+        kl_mean: Float[torch.Tensor, "batch_size"] = masked_mean(kl_real, loss_masks_real, dim=-1)  # noqa: F821
 
         # NOTE (erictang000): only supporting custom rewards currently
         kl_loss_coef = (
@@ -1597,7 +1607,7 @@ class RayPPOTrainer:
 
         # update the kl controller
         if self.reward_kl_controller is not None:
-            self.reward_kl_controller.update(current=avg_kl, n_steps=kl.shape[0])  # n_steps is just the batch size
+            self.reward_kl_controller.update(current=avg_kl, n_steps=real_len)
         if "metrics" not in data.metadata:
             data.metadata["metrics"] = {}
 
@@ -1629,13 +1639,18 @@ class RayPPOTrainer:
         advantages = data["advantages"]
         response_mask = data["response_mask"]
 
-        # Step 1: Z-score normalization (if enabled)
+        # Step 1: Z-score normalization over real response tokens (if enabled)
         if self.cfg.trainer.algorithm.advantage_batch_normalize:
-            num_actions = response_mask.sum()
-            mean = advantages.mean()
-            std = ((advantages - mean).pow(2) * response_mask).sum()
-            rstd = (std / num_actions).clamp(min=1e-8).rsqrt()
-            data["advantages"] = (advantages - mean) * rstd
+            real_len = real_batch_size(data)
+            adv_real = advantages[:real_len]
+            mask_real = response_mask[:real_len]
+            normed = torch.zeros_like(advantages)
+            if mask_real.sum() > 0:
+                mean = ppo_utils.masked_mean(adv_real, mask_real)
+                var = ppo_utils.masked_var(adv_real, mask_real, unbiased=False)
+                rstd = var.clamp(min=1e-8).rsqrt()
+                normed[:real_len] = (adv_real - mean) * rstd * mask_real
+            data["advantages"] = normed
 
         # Step 2: Loss reduction normalization per mini-batch
         normalized_advantages = torch.zeros_like(advantages)

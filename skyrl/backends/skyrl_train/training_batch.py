@@ -658,6 +658,15 @@ def append_tensor_list_padding(key: str, field: TensorList, count: int) -> Tenso
     return TensorList.cat([field, TensorList([row.clone() for _ in range(count)])])
 
 
+def real_batch_size(batch: TrainingInputBatch) -> int:
+    """Return the number of non-padded leading rows in ``batch`` (excluding ``pad_size`` tail rows)."""
+    total = len(batch)
+    pad_size = int((batch.metadata or {}).get("pad_size", 0))
+    if total <= 0 or pad_size < 0 or pad_size >= total:
+        raise ValueError(f"Invalid pad_size={pad_size} for batch of length {total}")
+    return total - pad_size
+
+
 def pad_training_input_batch(unpadded_batch: TrainingInputBatch, pad_size: int) -> TrainingInputBatch:
     """Pad `pad_size` entries to `unpadded_batch`, return a newly allocated TrainingInputBatch. If pad_size is 0, return the original batch."""
     # TODO(Charlie): This incurs 2x CPU memory usage when pad_size > 0. Optimize when needed.
