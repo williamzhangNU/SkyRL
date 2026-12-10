@@ -508,12 +508,13 @@ class RayPPOTrainer:
                         self._training_control.should_evaluate = False
 
                         # 8. conditionally save checkpoints and hf model
-                        is_epoch_end = self.global_step % len(self.train_dataloader) == 0
-                        hf_model_save = self.cfg.trainer.hf_save_interval > 0 and (
-                            is_epoch_end or self.global_step % self.cfg.trainer.hf_save_interval == 0
+                        hf_model_save = (
+                            self.cfg.trainer.hf_save_interval > 0
+                            and self.global_step % self.cfg.trainer.hf_save_interval == 0
                         )
-                        ckpt_interval_save = self.cfg.trainer.ckpt_interval > 0 and (
-                            is_epoch_end or self.global_step % self.cfg.trainer.ckpt_interval == 0
+                        ckpt_interval_save = (
+                            self.cfg.trainer.ckpt_interval > 0
+                            and self.global_step % self.cfg.trainer.ckpt_interval == 0
                         )
                         will_save_ckpts = force_save or ckpt_interval_save
                         if will_save_ckpts:
@@ -525,6 +526,7 @@ class RayPPOTrainer:
                                 self.save_models()
 
                         # 9. conditionally sync policy and ref at the end of the epoch
+                        is_epoch_end = self.global_step % len(self.train_dataloader) == 0
                         if (
                             self.cfg.trainer.update_ref_every_epoch
                             and self.ref_model is not None

@@ -573,15 +573,6 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                                     f"sample_full_batch: epoch {epoch} exhausted with a partial mini-batch of "
                                     f"{len(cur_generation_group_mini_batch)} group(s); discarding and ending the epoch."
                                 )
-                            # Save the end-of-epoch checkpoint the normal is_epoch_end path would have, since
-                            # we break before reaching it.
-                            if self.cfg.trainer.ckpt_interval > 0:
-                                with self._phase_gauge.timed_phase("save_checkpoints", self.all_timings):
-                                    ckpt_path = await asyncio.to_thread(self.save_checkpoints)
-                                self._fire("on_save", ckpt_path=ckpt_path)
-                            if self.cfg.trainer.hf_save_interval > 0:
-                                with self._phase_gauge.timed_phase("save_hf_model", self.all_timings):
-                                    await asyncio.to_thread(self.save_models)
                             break
 
                         self._fire("on_step_start")
@@ -654,12 +645,13 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                             self.all_metrics.update(eval_metrics)
                         self._fire("on_eval_end", metrics=eval_metrics)
 
-                    # 7. Checkpointing. At interval, at the last step of each epoch, and when a callback asks.
+                    # 7. Checkpointing. Strictly at configured step intervals and when a callback asks;
+                    # final end-of-training saves are handled by the post-loop safety net.
                     saved_ckpt_at_last_step = False
                     saved_hf_at_last_step = False
-                    is_epoch_end = trained_steps_this_epoch == self.num_steps_per_epoch
-                    ckpt_interval_save = self.cfg.trainer.ckpt_interval > 0 and (
-                        is_epoch_end or self.global_step % self.cfg.trainer.ckpt_interval == 0
+                    ckpt_interval_save = (
+                        self.cfg.trainer.ckpt_interval > 0
+                        and self.global_step % self.cfg.trainer.ckpt_interval == 0
                     )
                     if force_save or ckpt_interval_save:
                         async with self._step_deadline():
@@ -667,12 +659,14 @@ class FullyAsyncRayPPOTrainer(RayPPOTrainer):
                                 ckpt_path = await asyncio.to_thread(self.save_checkpoints)
                         self._fire("on_save", ckpt_path=ckpt_path)
                         saved_ckpt_at_last_step = True
-                    if self.cfg.trainer.hf_save_interval > 0:
-                        if is_epoch_end or self.global_step % self.cfg.trainer.hf_save_interval == 0:
-                            async with self._step_deadline():
-                                with self._phase_gauge.timed_phase("save_hf_model", self.all_timings):
-                                    await asyncio.to_thread(self.save_models)
-                            saved_hf_at_last_step = True
+                    if (
+                        self.cfg.trainer.hf_save_interval > 0
+                        and self.global_step % self.cfg.trainer.hf_save_interval == 0
+                    ):
+                        async with self._step_deadline():
+                            with self._phase_gauge.timed_phase("save_hf_model", self.all_timings):
+                                await asyncio.to_thread(self.save_models)
+                        saved_hf_at_last_step = True
 
                     log_payload = {**self.all_metrics, **{"timing/" + k: v for k, v in self.all_timings.items()}}
                     if self._ray_gpu_monitor is not None:

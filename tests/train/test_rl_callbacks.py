@@ -448,7 +448,7 @@ def test_callbacks_fire_during_fully_async_training(monkeypatch):
     cfg.trainer.algorithm.policy_loss_type = "rollout_is"
     cfg.generator.batched = False
     cfg.trainer.eval_before_train = True
-    # Saves at step 2 (interval and epoch end), so the step-1 save comes only from the force-save callback.
+    # Saves at step 2 (configured interval), so the step-1 save comes only from the force-save callback.
     cfg.trainer.ckpt_interval = 2
 
     tokenizer = MagicMock()
@@ -641,3 +641,193 @@ def test_fully_async_trainer_final_save_uses_last_trained_step_and_skips_duplica
         on_train_end = [snap["global_step"] for name, snap in recorder.events if name == "on_train_end"]
         assert on_save == [1]
         assert on_train_end == [1]
+
+
+def test_sync_trainer_positive_intervals_ignore_epoch_end(monkeypatch):
+    """Positive ckpt_interval / hf_save_interval fire strictly on step modulo plus final safety net,
+    not on intermediate epoch boundaries."""
+    cfg = _build_test_cfg()
+    cfg.trainer.epochs = 3  # 2 steps/epoch -> 6 steps total; epoch ends at steps 2, 4, 6
+    cfg.trainer.eval_interval = 0
+    cfg.trainer.ckpt_interval = 3
+    cfg.trainer.hf_save_interval = 5
+
+    tokenizer = MagicMock()
+    tokenizer.pad_token_id = 0
+    tokenizer.eos_token_id = 2
+
+    trainer = RayPPOTrainer(
+        cfg=cfg,
+        tracker=MagicMock(),
+        tokenizer=tokenizer,
+        train_dataset=DummyDataset(size=4),
+        eval_dataset=DummyDataset(size=2),
+        inference_engine_client=None,
+        generator=MagicMock(),
+    )
+    dispatch_mock = MagicMock()
+    dispatch_mock.save_weights_for_sampler = AsyncMock(return_value=None)
+    dispatch_mock.get_lcm_dp_size = MagicMock(return_value=1)
+    trainer.dispatch = dispatch_mock
+
+    ckpt_steps: list[int] = []
+    hf_steps: list[int] = []
+    monkeypatch.setattr(trainer, "init_weight_sync_state", lambda: None)
+    monkeypatch.setattr(
+        trainer,
+        "generate",
+        AsyncMock(return_value={"rollout_metrics": None, "response_ids": [[1]], "rewards": [0.0]}),
+    )
+    monkeypatch.setattr(trainer, "postprocess_generator_output", lambda gen_out, uids: (gen_out, uids))
+    monkeypatch.setattr(trainer, "convert_to_training_input", lambda *_args, **_kw: _stub_training_input())
+    monkeypatch.setattr(trainer, "fwd_logprobs_values_reward", lambda batch: batch)
+    monkeypatch.setattr(trainer, "compute_advantages_and_returns", lambda batch: batch)
+    monkeypatch.setattr(trainer, "train_critic_and_policy", lambda batch: {"policy_loss": 0.42})
+    monkeypatch.setattr(
+        "skyrl.train.trainer.prepare_generator_input",
+        lambda *_args, **_kw: ({"prompts": [[{"role": "user", "content": "q"}]]}, ["uid-0"]),
+    )
+    monkeypatch.setattr(trainer, "save_checkpoints", lambda: (ckpt_steps.append(trainer.global_step), _FAKE_CKPT_PATH)[1])
+    monkeypatch.setattr(trainer, "save_models", lambda: hf_steps.append(trainer.global_step))
+
+    asyncio.run(trainer.train())
+
+    assert ckpt_steps == [3, 6]
+    assert hf_steps == [5, 6]
+
+
+def test_fully_async_trainer_positive_intervals_ignore_epoch_end(monkeypatch):
+    """FullyAsyncRayPPOTrainer fires positive save intervals strictly on step modulo plus final safety net."""
+    from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
+
+    cfg = _build_test_cfg()
+    cfg.trainer.epochs = 3  # 1 step/epoch -> 3 steps total; epoch ends at steps 1, 2, 3
+    cfg.trainer.eval_interval = 0
+    cfg.trainer.ckpt_interval = 2
+    cfg.trainer.hf_save_interval = 3
+    cfg.trainer.fully_async.enabled = True
+    cfg.trainer.fully_async.simulate_training = False
+    cfg.trainer.fully_async.num_parallel_generation_workers = cfg.trainer.train_batch_size
+    cfg.trainer.policy_mini_batch_size = cfg.trainer.train_batch_size
+    cfg.trainer.algorithm.policy_loss_type = "rollout_is"
+    cfg.generator.batched = False
+
+    tokenizer = MagicMock()
+    tokenizer.pad_token_id = 0
+    tokenizer.eos_token_id = 2
+
+    trainer = FullyAsyncRayPPOTrainer(
+        cfg=cfg,
+        tracker=MagicMock(),
+        tokenizer=tokenizer,
+        train_dataset=DummyDataset(size=2),
+        eval_dataset=DummyDataset(size=2),
+        inference_engine_client=None,
+        generator=MagicMock(),
+    )
+    dispatch_mock = MagicMock()
+    dispatch_mock.save_weights_for_sampler = AsyncMock(return_value=None)
+    dispatch_mock.get_timing_metrics = MagicMock(return_value={})
+    trainer.dispatch = dispatch_mock
+
+    ckpt_steps: list[int] = []
+    hf_steps: list[int] = []
+    step_groups = iter([["uid-0", "uid-1"], ["uid-2", "uid-3"], ["uid-4", "uid-5"]])
+
+    async def _collect(*_args, **_kwargs):
+        return [SimpleNamespace(uid=uid) for uid in next(step_groups)], [], False
+
+    monkeypatch.setattr(trainer, "init_weight_sync_state", lambda: None)
+    monkeypatch.setattr(trainer, "_run_generate_for_a_group_loop", AsyncMock(return_value=None))
+    monkeypatch.setattr(trainer, "_collect_generation_mini_batch", _collect)
+    monkeypatch.setattr(
+        trainer, "convert_generation_group_mini_batch_to_training_input", lambda *_args: _stub_training_input()
+    )
+    monkeypatch.setattr(trainer, "_run_training", AsyncMock(return_value={"policy_loss": 0.42}))
+    monkeypatch.setattr(
+        trainer, "save_checkpoints", lambda: (ckpt_steps.append(trainer.global_step), _FAKE_CKPT_PATH)[1]
+    )
+    monkeypatch.setattr(trainer, "save_models", lambda: hf_steps.append(trainer.global_step))
+    monkeypatch.setattr(trainer._staleness_manager, "validate_state_at_epoch_end", AsyncMock(return_value=None))
+
+    asyncio.run(trainer.train())
+
+    assert ckpt_steps == [2, 3]
+    assert hf_steps == [3]
+
+
+def test_fully_async_trainer_partial_batch_break_skips_epoch_end_save(monkeypatch):
+    """FullyAsyncRayPPOTrainer does not write epoch-end checkpoints on partial-batch break;
+    only step-modulo saves and the post-loop final safety net fire."""
+    from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
+
+    cfg = _build_test_cfg()
+    cfg.trainer.epochs = 2
+    cfg.trainer.eval_interval = 0
+    cfg.trainer.ckpt_interval = 5
+    cfg.trainer.hf_save_interval = 5
+    cfg.trainer.fully_async.enabled = True
+    cfg.trainer.fully_async.simulate_training = False
+    cfg.trainer.fully_async.num_parallel_generation_workers = cfg.trainer.train_batch_size
+    cfg.trainer.policy_mini_batch_size = cfg.trainer.train_batch_size
+    cfg.trainer.algorithm.policy_loss_type = "rollout_is"
+    cfg.generator.batched = False
+
+    tokenizer = MagicMock()
+    tokenizer.pad_token_id = 0
+    tokenizer.eos_token_id = 2
+
+    trainer = FullyAsyncRayPPOTrainer(
+        cfg=cfg,
+        tracker=MagicMock(),
+        tokenizer=tokenizer,
+        train_dataset=DummyDataset(size=4),  # 2 steps/epoch max; each epoch breaks early
+        eval_dataset=DummyDataset(size=2),
+        inference_engine_client=None,
+        generator=MagicMock(),
+    )
+    dispatch_mock = MagicMock()
+    dispatch_mock.save_weights_for_sampler = AsyncMock(return_value=None)
+    dispatch_mock.get_timing_metrics = MagicMock(return_value={})
+    trainer.dispatch = dispatch_mock
+
+    ckpt_steps: list[int] = []
+    hf_steps: list[int] = []
+    filtered_calls: list[list[str]] = []
+
+    collect_plan = iter(
+        [
+            ([SimpleNamespace(uid="uid-0"), SimpleNamespace(uid="uid-1")], [], False),
+            ([SimpleNamespace(uid="uid-p0")], [], True),  # epoch 0 partial-batch break
+            ([SimpleNamespace(uid="uid-2"), SimpleNamespace(uid="uid-3")], [], False),
+            ([SimpleNamespace(uid="uid-p1")], [], True),  # epoch 1 partial-batch break
+        ]
+    )
+
+    async def _collect(*_args, **_kwargs):
+        return next(collect_plan)
+
+    async def _mark_filtered(uids):
+        filtered_calls.append(list(uids))
+
+    monkeypatch.setattr(trainer, "init_weight_sync_state", lambda: None)
+    monkeypatch.setattr(trainer, "_run_generate_for_a_group_loop", AsyncMock(return_value=None))
+    monkeypatch.setattr(trainer, "_collect_generation_mini_batch", _collect)
+    monkeypatch.setattr(trainer.async_train_dataloader, "mark_filtered_uids", _mark_filtered)
+    monkeypatch.setattr(trainer._staleness_manager, "on_rollout_filtered", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        trainer, "convert_generation_group_mini_batch_to_training_input", lambda *_args: _stub_training_input()
+    )
+    monkeypatch.setattr(trainer, "_run_training", AsyncMock(return_value={"policy_loss": 0.42}))
+    monkeypatch.setattr(
+        trainer, "save_checkpoints", lambda: (ckpt_steps.append(trainer.global_step), _FAKE_CKPT_PATH)[1]
+    )
+    monkeypatch.setattr(trainer, "save_models", lambda: hf_steps.append(trainer.global_step))
+    monkeypatch.setattr(trainer._staleness_manager, "validate_state_at_epoch_end", AsyncMock(return_value=None))
+
+    asyncio.run(trainer.train())
+
+    assert filtered_calls == [["uid-p0"], ["uid-p1"]]
+    # No mid-run save on epoch 0 partial-batch break (step 1); only post-loop final safety net at step 2.
+    assert ckpt_steps == [2]
+    assert hf_steps == [2]
