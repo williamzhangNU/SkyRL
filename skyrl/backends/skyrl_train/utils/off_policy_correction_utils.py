@@ -6,7 +6,7 @@ from typing import ClassVar, Optional, Tuple
 import torch
 from omegaconf import DictConfig
 
-from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean, safe_exp_delta
+from skyrl.backends.skyrl_train.utils.torch_utils import safe_exp_delta
 
 #: ``sampler_ratio`` clamps ``log π - log q`` to ``±`` this, so the ratio has no gradient past it.
 SAMPLER_LOG_RATIO_CLIP = 20.0
@@ -391,6 +391,23 @@ def compute_sequence_mask(
         raise ValueError(f"Unknown sequence_mask_metric: {sequence_mask_metric}")
 
 
+def compute_is_ratio_metrics(is_ratio: torch.Tensor, loss_mask: torch.Tensor) -> dict[str, float]:
+    """Mean, std (population, as verl's ``compute_is_metrics``), max and min of the IS ratio over
+    the loss tokens only. Without loss tokens all four are NaN ("no data"), which the metric
+    reduction of `is_ratio_*` metrics skips."""
+    with torch.no_grad():
+        active = loss_mask > 0
+        if not active.any():
+            return dict.fromkeys(("is_ratio_mean", "is_ratio_std", "is_ratio_max", "is_ratio_min"), float("nan"))
+        ratios = is_ratio[active].float()
+        return {
+            "is_ratio_mean": ratios.mean().item(),
+            "is_ratio_std": ratios.std(unbiased=False).item(),
+            "is_ratio_max": ratios.max().item(),
+            "is_ratio_min": ratios.min().item(),
+        }
+
+
 def compute_off_policy_correction(
     old_log_probs: torch.Tensor,
     rollout_logprobs: torch.Tensor,
@@ -442,11 +459,7 @@ def compute_off_policy_correction(
         return None, {}, loss_mask
 
     is_ratio = safe_exp_delta(old_log_probs - rollout_logprobs, clip=20.0, out_dtype=old_log_probs.dtype)
-    metrics = {}
-    metrics["is_ratio_mean"] = masked_mean(is_ratio, loss_mask).mean().detach().item()
-    metrics["is_ratio_std"] = (is_ratio * loss_mask).std().detach().item()
-    metrics["is_ratio_max"] = (is_ratio * loss_mask).max().detach().item()
-    metrics["is_ratio_min"] = (is_ratio * loss_mask).min().detach().item()
+    metrics = compute_is_ratio_metrics(is_ratio, loss_mask)
 
     # Optionally apply outlier token mask if enabled
     if apply_outlier_token_mask:

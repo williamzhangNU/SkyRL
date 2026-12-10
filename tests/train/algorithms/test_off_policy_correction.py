@@ -4,6 +4,8 @@ Tests for off policy correction utilities.
 uv run --isolated --extra dev -- pytest tests/train/algorithms/test_off_policy_correction.py
 """
 
+import math
+
 import pytest
 import torch
 
@@ -434,6 +436,52 @@ def test_compute_off_policy_correction_tis_only():
     # Check metrics are populated
     assert "is_ratio_mean" in metrics
     assert "tis_token_clip_high_ratio" in metrics
+
+
+def _tis_only_config() -> OffPolicyCorrectionConfig:
+    return OffPolicyCorrectionConfig(tis_ratio_type="token", token_tis_ratio_clip_high=100.0, sequence_mask_metric=None)
+
+
+def test_compute_off_policy_correction_is_ratio_metrics_ignore_masked_tokens():
+    """is_ratio_{mean,std,max,min} are statistics of the loss tokens only: masked tokens (whose
+    ratio is arbitrary) must not pull the min to 0 or shift the mean and std."""
+    # Loss-token log ratios: log 2, log 0.5, log 4 -> ratios 2.0, 0.5, 4.0; masked tokens: ratio e^-3, e^3.
+    old_log_probs = torch.log(torch.tensor([[2.0, 0.5, 1.0], [4.0, 1.0, 1.0]]))
+    rollout_logprobs = torch.tensor([[0.0, 0.0, 3.0], [0.0, -3.0, 0.0]])
+    loss_mask = torch.tensor([[1.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
+
+    _, metrics, _ = compute_off_policy_correction(old_log_probs, rollout_logprobs, loss_mask, _tis_only_config())
+
+    active = torch.tensor([2.0, 0.5, 4.0])
+    assert metrics["is_ratio_mean"] == pytest.approx(active.mean().item(), rel=1e-5)
+    assert metrics["is_ratio_std"] == pytest.approx(active.std(unbiased=False).item(), rel=1e-5)
+    assert metrics["is_ratio_max"] == pytest.approx(4.0, rel=1e-5)
+    assert metrics["is_ratio_min"] == pytest.approx(0.5, rel=1e-5)
+
+
+def test_compute_off_policy_correction_is_ratio_metrics_empty_mask():
+    """A micro-batch without loss tokens reports 'no data': NaN for all four metrics."""
+    old_log_probs = torch.tensor([[-1.0, -2.0]])
+    rollout_logprobs = torch.tensor([[-1.5, -1.0]])
+    loss_mask = torch.zeros(1, 2)
+
+    _, metrics, _ = compute_off_policy_correction(old_log_probs, rollout_logprobs, loss_mask, _tis_only_config())
+
+    for key in ("is_ratio_mean", "is_ratio_std", "is_ratio_max", "is_ratio_min"):
+        assert math.isnan(metrics[key]), key
+
+
+def test_compute_off_policy_correction_is_ratio_metrics_one_loss_token():
+    """With one loss token the population std is 0.0 (unbiased=False), not NaN."""
+    old_log_probs = torch.log(torch.tensor([[2.0, 1.0]]))
+    rollout_logprobs = torch.tensor([[0.0, 3.0]])
+    loss_mask = torch.tensor([[1.0, 0.0]])
+
+    _, metrics, _ = compute_off_policy_correction(old_log_probs, rollout_logprobs, loss_mask, _tis_only_config())
+
+    assert metrics["is_ratio_std"] == 0.0
+    for key in ("is_ratio_mean", "is_ratio_max", "is_ratio_min"):
+        assert metrics[key] == pytest.approx(2.0, rel=1e-5), key
 
 
 def test_compute_off_policy_correction_sequence_mask_only():
