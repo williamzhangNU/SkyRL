@@ -81,6 +81,7 @@ from skyrl.backends.skyrl_train.utils.sample_support_replay import (
     score_centering_metrics,
 )
 from skyrl.backends.skyrl_train.utils.torch_utils import masked_mean
+from skyrl.backends.skyrl_train.workers.model_wrapper import vlm_vision_inputs
 from skyrl.backends.skyrl_train.workers.worker_utils import (
     compute_minibatch_rollout_logprob_diff_metrics,
 )
@@ -193,6 +194,22 @@ def _build_replay_metadata_layout(
         fp8_recipe=fp8_recipe,
         seq_align=seq_align,
     )
+
+
+def vlm_model_inputs(batch) -> dict:
+    """A micro-batch's vision inputs for the model, checked on every pipeline stage (vlm_vision_inputs): none when
+    no row holds an image; the pixels go to the first stage only, the grid to every stage.
+
+    No stand-in image for a rank without one (as the FSDP wrapper runs): the ranks that share a vision tower's
+    collectives (tensor and context parallel) get the same micro-batch, and data-parallel ranks reduce gradient
+    buffers whether or not a parameter got a gradient."""
+    pixels, grid = vlm_vision_inputs(batch.get("pixel_values"), batch.get("image_grid_thw"))
+    out = {}
+    if pixels is not None and mpu.get_pipeline_model_parallel_rank() == 0:
+        out["pixel_values"] = pixels
+    if grid is not None:
+        out["image_grid_thw"] = grid
+    return out
 
 
 class MegatronModelWrapper:
@@ -539,11 +556,7 @@ class MegatronModelWrapper:
                 batch, sub_seq_lengths, enabled=self.cfg.algorithm.enable_sample_support_replay
             )
 
-            vlm_inputs = {}
-            if batch.get("pixel_values") is not None and mpu.get_pipeline_model_parallel_rank() == 0:
-                vlm_inputs["pixel_values"] = torch.cat(batch["pixel_values"].tensors, dim=0)
-            if batch.get("image_grid_thw") is not None:
-                vlm_inputs["image_grid_thw"] = torch.cat(batch["image_grid_thw"].tensors, dim=0)
+            vlm_inputs = vlm_model_inputs(batch)
 
             if self.remove_microbatch_padding:
                 new_sequences, packed_seq_params = preprocess_packed_seqs(
@@ -1236,11 +1249,7 @@ class MegatronModelWrapper:
                 batch, sub_seq_lengths, enabled=self.cfg.algorithm.enable_sample_support_replay
             )
 
-            vlm_inputs = {}
-            if batch.get("pixel_values") is not None and mpu.get_pipeline_model_parallel_rank() == 0:
-                vlm_inputs["pixel_values"] = torch.cat(batch["pixel_values"].tensors, dim=0)
-            if batch.get("image_grid_thw") is not None:
-                vlm_inputs["image_grid_thw"] = torch.cat(batch["image_grid_thw"].tensors, dim=0)
+            vlm_inputs = vlm_model_inputs(batch)
 
             if self.remove_microbatch_padding:
                 new_sequences, packed_seq_params = preprocess_packed_seqs(

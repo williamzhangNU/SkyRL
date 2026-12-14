@@ -3,6 +3,7 @@
 # https://github.com/OpenRLHF/OpenRLHF/blob/main/openrlhf/models/actor.py
 # https://github.com/OpenRLHF/OpenRLHF/blob/main/openrlhf/models/model.py
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from typing import Optional, Union
 
@@ -106,6 +107,150 @@ class _SampleSupportChannels:
                 self.row_ids, sp_size=sp_size, input_padding_value=SAMPLE_SUPPORT_NO_ROW
             )[0],
             loss_mask=ulysses_pad_and_slice_inputs(self.loss_mask, sp_size=sp_size)[0],
+        )
+
+
+def vlm_vision_inputs(pixel_values, image_grid_thw):
+    """A micro-batch's vision inputs as the model takes them: each ``TensorList`` concatenated, and ``(None, None)``
+    when no row holds an image. A row without an image carries zero-row tensors (so batches with and without images
+    concatenate); zero-row pixels would send the model into its vision tower with no grid.
+
+    Refuses inputs that disagree: pixels without a grid or a grid without pixels, a row whose pixels and grid are not
+    both empty or both not, and a pixel count other than the grids' patch count. Image placeholder tokens without an
+    image are not refused: a sampled response may hold one, and the model embeds it as text."""
+    if (pixel_values is None) != (image_grid_thw is None):
+        raise ValueError(
+            "VLM micro-batch: pixel_values and image_grid_thw come together or not at all; got "
+            f"pixel_values={'None' if pixel_values is None else type(pixel_values).__name__}, "
+            f"image_grid_thw={'None' if image_grid_thw is None else type(image_grid_thw).__name__}"
+        )
+    if pixel_values is None:
+        return None, None
+    pixel_rows = pixel_values.tensors if isinstance(pixel_values, TensorList) else [pixel_values]
+    grid_rows = image_grid_thw.tensors if isinstance(image_grid_thw, TensorList) else [image_grid_thw]
+    if len(pixel_rows) != len(grid_rows):
+        raise ValueError(f"VLM micro-batch: {len(pixel_rows)} rows of pixels but {len(grid_rows)} rows of grids")
+    for i, (pv, thw) in enumerate(zip(pixel_rows, grid_rows)):
+        if (pv.shape[0] == 0) != (thw.shape[0] == 0):
+            raise ValueError(f"VLM micro-batch row {i}: {pv.shape[0]} pixel rows but {thw.shape[0]} image grids")
+    pixel_values = torch.cat(pixel_rows, dim=0)
+    image_grid_thw = torch.cat(grid_rows, dim=0)
+    if image_grid_thw.shape[0] == 0:
+        return None, None
+    patches = int(image_grid_thw.prod(-1).sum())
+    if pixel_values.shape[0] != patches:
+        raise ValueError(f"VLM micro-batch: {pixel_values.shape[0]} pixel rows but the image grids hold {patches}")
+    return pixel_values, image_grid_thw
+
+
+def stand_in_image_size(config) -> tuple[int, int, int] | None:
+    """``(patches, patch_dim, merge)`` of the smallest image a Qwen-style vision tower takes (flattened
+    ``channels x temporal x patch x patch`` patches on a ``1 x merge x merge`` grid), or None for a tower that takes
+    other inputs (no ``spatial_merge_size``, a non-square ``patch_size``)."""
+    vc = getattr(config, "vision_config", None)
+    patch = getattr(vc, "patch_size", None)
+    if isinstance(patch, (tuple, list)):
+        patch = patch[0] if len(set(patch)) == 1 else None
+    merge = getattr(vc, "spatial_merge_size", None)
+    temporal = getattr(vc, "temporal_patch_size", None)
+    channels = getattr(vc, "in_channels", None)
+    if not all(isinstance(x, int) and x > 0 for x in (patch, merge, temporal, channels)):
+        return None
+    return merge * merge, channels * temporal * patch * patch, merge
+
+
+def vision_tower_is_sharded(model) -> bool:
+    """Whether ``model`` runs under FSDP2 across more than one rank, so its vision tower's forward and backward are
+    collectives every rank must run together."""
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return False
+    if torch.distributed.get_world_size() < 2:
+        return False
+    from torch.distributed.fsdp import FSDPModule
+
+    return any(isinstance(m, FSDPModule) for m in model.modules())
+
+
+def any_rank_has_images(has_images: bool, can_stand_in: bool, device: torch.device) -> bool:
+    """Whether the micro-batch of any rank of the default process group holds an image: one all_reduce on every
+    rank. Call it only where the vision tower is sharded (vision_tower_is_sharded), so every rank runs the same
+    forwards. Raises on every rank when one has an image and another has none and cannot run a stand-in image (its
+    ranks would wait on each other's vision tower collectives)."""
+    flags = torch.tensor([int(has_images), int(not has_images and not can_stand_in)], device=device)
+    torch.distributed.all_reduce(flags, op=torch.distributed.ReduceOp.MAX)
+    any_images, any_unable = (bool(x) for x in flags.tolist())
+    if any_images and any_unable:
+        raise ValueError(
+            "VLM micro-batch: some ranks have images and some have none, and this vision tower takes no stand-in "
+            "image (stand_in_image_size); give every rank's micro-batch the same image/no-image mix"
+        )
+    return any_images
+
+
+def _flat_tensors(x) -> list[torch.Tensor]:
+    """Every tensor in ``x`` (a tensor, or tuples, lists and dicts of them, as model outputs are)."""
+    if isinstance(x, torch.Tensor):
+        return [x]
+    parts = x.values() if isinstance(x, dict) else x if isinstance(x, (list, tuple)) else ()
+    return [t for v in parts for t in _flat_tensors(v)]
+
+
+class _ZeroTerm(torch.autograd.Function):
+    """A zero scalar whose backward gives each input a zero gradient. It never reads the incoming gradient: that is
+    the embeddings' gradient summed (``grad.sum()``), which overflows to inf in float16 and would make ``inf * 0.0``
+    NaN in every vision gradient."""
+
+    @staticmethod
+    def forward(ctx, *tensors):
+        ctx.specs = [(t.shape, t.dtype, t.device) for t in tensors]
+        return tensors[0].new_zeros((), dtype=torch.float32)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return tuple(
+            torch.zeros(shape, dtype=dtype, device=device) if needed else None
+            for (shape, dtype, device), needed in zip(ctx.specs, ctx.needs_input_grad)
+        )
+
+
+def _zero_term(x) -> torch.Tensor | None:
+    """0 with a gradient path (zero gradients, _ZeroTerm) to every tensor in ``x``, or None when it holds none."""
+    tensors = _flat_tensors(x)
+    return _ZeroTerm.apply(*tensors) if tensors else None
+
+
+@contextmanager
+def stand_in_image(model, size: tuple[int, int, int]):
+    """While open, the model's first input-embedding forward also runs the vision tower on one zero image of ``size``
+    (stand_in_image_size) and adds a zero term from all it returns (pooled and DeepStack features, _zero_term) to
+    the embeddings. Raises on leaving unless the embeddings ran exactly once.
+
+    A rank whose micro-batch has no image runs it when a peer's has one: FSDP2 shards the vision tower, so every rank
+    must run its forward (all_gather) and keep it in the loss graph (reduce_scatter in backward). Running it inside
+    the model's forward, where a rank with images runs the tower, keeps the ranks' collectives in one order (root
+    module first), on the embeddings' device (CPU offload keeps parameters off it). Only the first call runs the
+    tower, as a rank with images runs it once."""
+    patches, dim, merge = size
+    calls = []
+
+    def hook(module, args, embeds):
+        calls.append(None)
+        if len(calls) > 1:
+            return embeds
+        pixels = torch.zeros((patches, dim), dtype=embeds.dtype, device=embeds.device)
+        grid = torch.tensor([[1, merge, merge]], dtype=torch.long, device=embeds.device)
+        out = model.get_image_features(pixel_values=pixels, image_grid_thw=grid)
+        return embeds + _zero_term(out).to(embeds.dtype)
+
+    handle = model.get_input_embeddings().register_forward_hook(hook)
+    try:
+        yield
+    finally:
+        handle.remove()
+    if len(calls) != 1:
+        raise RuntimeError(
+            f"VLM stand-in image: the model ran its input embeddings {len(calls)} times in one forward, not once; "
+            "its peers ran the vision tower once"
         )
 
 
@@ -313,6 +458,9 @@ class HFModelWrapper(nn.Module):
         else:
             self.model = pretrain_or_model
 
+        # The smallest image this model's vision tower takes, for a rank without one under FSDP2 (stand_in_image).
+        self.stand_in_size = stand_in_image_size(getattr(self.model, "config", None))
+        self._vision_sharded = None  # vision_tower_is_sharded, found on the first VLM forward (FSDP wraps later)
         self.logprobs_chunk_size = logprobs_chunk_size
 
         # TODO (sumanthrh): do the same for `logprobs_from_logits` and test.
@@ -345,7 +493,6 @@ class HFModelWrapper(nn.Module):
         With ``centering_weight`` (sample-support replay only), ``output`` also holds the
         canonical-position ``SampleSupportScores`` under ``SCORE_CENTERING_SCORES_KEY``.
         """
-        has_image_inputs = pixel_values is not None or image_grid_thw is not None
         support_channels = None
         if centering_weight is not None and not enable_sample_support_replay:
             raise ValueError("score centering requires sample-support replay")
@@ -364,12 +511,7 @@ class HFModelWrapper(nn.Module):
             ), "remove_microbatch_padding is not supported with VLM vision inputs"
             assert self.sequence_parallel_size == 1, "Sequence parallelism is not supported with VLM vision inputs"
 
-            if has_image_inputs:
-                # Convert TensorList -> concatenated tensors for the HF model
-                if isinstance(pixel_values, TensorList):
-                    pixel_values = torch.cat(pixel_values.tensors, dim=0)
-                if isinstance(image_grid_thw, TensorList):
-                    image_grid_thw = torch.cat(image_grid_thw.tensors, dim=0)
+            pixel_values, image_grid_thw = vlm_vision_inputs(pixel_values, image_grid_thw)
 
         position_ids = attention_mask.long().cumsum(-1) - 1
         position_ids.masked_fill_(attention_mask == 0, 1)
@@ -426,12 +568,21 @@ class HFModelWrapper(nn.Module):
                 )
                 if mm_ids is not None:
                     vlm_kwargs["mm_token_type_ids"] = mm_ids
-                return self.model(
-                    sequences_fwd,
-                    attention_mask=attention_mask_fwd,
-                    position_ids=None,
-                    **vlm_kwargs,
-                )
+                has_images = pixel_values is not None
+                if self._vision_sharded is None:
+                    self._vision_sharded = vision_tower_is_sharded(self.model)
+                any_images = has_images
+                if self._vision_sharded:
+                    any_images = any_rank_has_images(has_images, self.stand_in_size is not None, sequences_fwd.device)
+                with stand_in_image(self.model, self.stand_in_size) if any_images and not has_images else nullcontext():
+                    # With images the model builds its 3D (M-RoPE) positions from the grids and the attention mask;
+                    # without, it would take arange(seq_len) and ignore left padding, so it gets the mask's positions.
+                    return self.model(
+                        sequences_fwd,
+                        attention_mask=attention_mask_fwd,
+                        position_ids=None if has_images else position_ids_fwd,
+                        **vlm_kwargs,
+                    )
             # NOTE (sumanthrh): Once we have position_ids, we don't need attention mask with flash attention.
             if self.remove_microbatch_padding and self.attn_implementation == "flash_attention_2":
                 # NOTE (sumanthrh): Don't use attention mask. position_ids is enough.
