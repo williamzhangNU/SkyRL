@@ -16,6 +16,7 @@
 # limitations under the License.
 
 from collections import OrderedDict
+import logging
 from typing import Union
 
 import torch
@@ -45,6 +46,61 @@ elif version.parse(torch.__version__) >= version.parse("2.4"):
     )
 else:
     fully_shard, MixedPrecisionPolicy, FSDPModule, CPUOffloadPolicy = None, None, None, None
+
+logger = logging.getLogger(__name__)
+
+
+def freeze_vision_modules(model: nn.Module) -> tuple[int, int]:
+    """Freeze vision encoder parameters (``model.visual`` and compatible ``visual``) in place.
+
+    Returns ``(frozen_params, trainable_params)`` measured in scalar elements and logs the counts.
+    """
+    roots = [model]
+    if hasattr(model, "get_base_model"):
+        try:
+            base = model.get_base_model()
+            if isinstance(base, nn.Module) and base is not model:
+                roots.append(base)
+        except Exception:
+            pass
+
+    vision_modules: list[tuple[str, nn.Module]] = []
+    seen_mod_ids: set[int] = set()
+    for root in roots:
+        inner = getattr(root, "model", None)
+        candidates = (
+            ("model.visual", getattr(inner, "visual", None) if isinstance(inner, nn.Module) else None),
+            ("visual", getattr(root, "visual", None)),
+        )
+        for label, mod in candidates:
+            if isinstance(mod, nn.Module) and id(mod) not in seen_mod_ids:
+                seen_mod_ids.add(id(mod))
+                vision_modules.append((label, mod))
+
+    frozen_params = 0
+    seen_param_ids: set[int] = set()
+    for _, mod in vision_modules:
+        for param in mod.parameters():
+            if id(param) not in seen_param_ids:
+                seen_param_ids.add(id(param))
+                param.requires_grad_(False)
+                frozen_params += param.numel()
+
+    if not vision_modules or frozen_params == 0:
+        raise ValueError(
+            "freeze_vision=True requested, but no vision encoder submodule (model.visual / visual) "
+            "with trainable parameters was found."
+        )
+
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    labels = ", ".join(label for label, _ in vision_modules)
+    logger.info(
+        "freeze_vision enabled: froze %d parameters across [%s]; %d trainable parameters remain.",
+        frozen_params,
+        labels,
+        trainable_params,
+    )
+    return frozen_params, trainable_params
 
 
 def init_fn(x: torch.nn.Module):

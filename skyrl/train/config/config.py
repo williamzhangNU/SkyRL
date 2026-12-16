@@ -906,6 +906,9 @@ class PolicyConfig(BaseConfig):
     language_model_only: bool = False
     """When True, skip vision encoder initialization for multimodal models (e.g. Qwen3.5).
     Loads only the language model backbone using AutoModelForCausalLM."""
+    freeze_vision: bool = False
+    """When True, freeze vision encoder parameters (``requires_grad_(False)``) before FSDP wrapping
+    while keeping the language-model backbone trainable."""
     inference_only_init: bool = False
     """When True, set up the policy worker for inference-only flows (forward + weight
     sync, no train_step), skipping the training-only state that would otherwise OOM
@@ -1973,6 +1976,11 @@ class TrainerConfig(BaseConfig):
         if self.fused_lm_head_logprob and self.strategy != "megatron":
             raise ValueError(
                 "fused_lm_head_logprob=True is only supported with the Megatron backend, "
+                f"got strategy={self.strategy!r}."
+            )
+        if self.policy.freeze_vision and self.strategy != "fsdp":
+            raise ValueError(
+                "trainer.policy.freeze_vision=True is only supported with strategy='fsdp', "
                 f"got strategy={self.strategy!r}."
             )
         lora = self.policy.model.lora

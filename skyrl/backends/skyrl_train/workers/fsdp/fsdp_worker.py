@@ -10,6 +10,7 @@ from transformers import AutoConfig
 from skyrl.backends.skyrl_train.distributed.dispatch import WorkerOutput
 from skyrl.backends.skyrl_train.distributed.fsdp_strategy import FSDPStrategy
 from skyrl.backends.skyrl_train.distributed.fsdp_utils import (
+    freeze_vision_modules,
     should_use_meta_init,
 )
 from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import (
@@ -94,6 +95,9 @@ class FSDPPolicyWorkerBase(PolicyWorkerBase):
             wrapped_model.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={"use_reentrant": self.cfg.gradient_checkpointing_use_reentrant}
             )
+
+        if self.cfg.policy.freeze_vision:
+            freeze_vision_modules(wrapped_model.model)
 
         self.model, self.optimizer, self.scheduler = strategy.prepare(
             (wrapped_model, None, None),
