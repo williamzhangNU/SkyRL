@@ -915,6 +915,9 @@ class PolicyConfig(BaseConfig):
     freeze_vision: bool = False
     """When True, freeze vision encoder parameters (``requires_grad_(False)``) before FSDP wrapping
     while keeping the language-model backbone trainable."""
+    head_dtype: Optional[str] = None
+    """Optional LM-head compute precision override for FSDP: None/'model' (backbone dtype) or 'float32'/'fp32'
+    (chunked Fp32HeadLogProbs over BF16 weights to match vLLM hf_overrides.head_dtype=float32)."""
     inference_only_init: bool = False
     """When True, set up the policy worker for inference-only flows (forward + weight
     sync, no train_step), skipping the training-only state that would otherwise OOM
@@ -1989,6 +1992,18 @@ class TrainerConfig(BaseConfig):
                 "trainer.policy.freeze_vision=True is only supported with strategy='fsdp', "
                 f"got strategy={self.strategy!r}."
             )
+        if self.policy.head_dtype is not None:
+            norm_hd = str(self.policy.head_dtype).strip().lower()
+            if norm_hd not in ("model", "float32", "fp32"):
+                raise ValueError(
+                    f"trainer.policy.head_dtype: got {self.policy.head_dtype!r}, "
+                    "want None, 'model', 'float32', or 'fp32'."
+                )
+            if norm_hd in ("float32", "fp32") and self.strategy != "fsdp":
+                raise ValueError(
+                    "trainer.policy.head_dtype='float32' is only supported with strategy='fsdp', "
+                    f"got strategy={self.strategy!r}."
+                )
         lora = self.policy.model.lora
         if (
             self.fused_lm_head_logprob

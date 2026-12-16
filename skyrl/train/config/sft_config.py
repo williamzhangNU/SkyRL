@@ -148,6 +148,9 @@ class SFTConfig(BaseConfig):
     freeze_vision: bool = False
     """Freeze vision encoder parameters during SFT while keeping the language-model backbone trainable.
     Maps to ``trainer.policy.freeze_vision``."""
+    head_dtype: Optional[str] = None
+    """Optional LM-head compute precision override (FSDP only): None/'model' or 'float32'/'fp32'.
+    Maps to ``trainer.policy.head_dtype``."""
     fused_lm_head_logprob: bool = False
     """Compute the LM head + log-probs in ``logprobs_chunk_size`` token chunks without materializing
     the full ``[T, vocab]`` logits (Megatron). Maps to ``trainer.fused_lm_head_logprob``."""
@@ -641,6 +644,14 @@ def validate_sft_cfg(cfg: SFTConfig) -> None:
 
     if cfg.freeze_vision and cfg.strategy != "fsdp":
         raise ValueError(f"freeze_vision=True is only supported with strategy='fsdp', got strategy={cfg.strategy!r}.")
+    if cfg.head_dtype is not None:
+        norm_hd = str(cfg.head_dtype).strip().lower()
+        if norm_hd not in ("model", "float32", "fp32"):
+            raise ValueError(f"head_dtype: got {cfg.head_dtype!r}, want None, 'model', 'float32', or 'fp32'.")
+        if norm_hd in ("float32", "fp32") and cfg.strategy != "fsdp":
+            raise ValueError(
+                f"head_dtype='float32' is only supported with strategy='fsdp', got strategy={cfg.strategy!r}."
+            )
 
     # ---- sequence packing checks ----
     if cfg.use_sequence_packing:
@@ -697,6 +708,7 @@ def build_skyrl_config_for_sft(sft_cfg: SFTConfig) -> SkyRLTrainConfig:
     cfg.trainer.policy.record_memory = sft_cfg.record_memory
     cfg.trainer.policy.language_model_only = sft_cfg.language_model_only
     cfg.trainer.policy.freeze_vision = sft_cfg.freeze_vision
+    cfg.trainer.policy.head_dtype = sft_cfg.head_dtype
     cfg.trainer.fused_lm_head_logprob = sft_cfg.fused_lm_head_logprob
     cfg.trainer.logprobs_chunk_size = sft_cfg.logprobs_chunk_size
     cfg.trainer.policy.torch_profiler_config = sft_cfg.torch_profiler_config

@@ -3,7 +3,7 @@
 # https://github.com/OpenRLHF/OpenRLHF/blob/main/openrlhf/models/actor.py
 # https://github.com/OpenRLHF/OpenRLHF/blob/main/openrlhf/models/model.py
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Union
 
 import numpy as np
@@ -23,6 +23,10 @@ from transformers import (
     BitsAndBytesConfig,
 )
 
+from skyrl.backends.skyrl_train.distributed.fsdp_utils import (
+    Fp32HeadLogProbs,
+    fp32_head_capture,
+)
 from skyrl.backends.skyrl_train.distributed.megatron.token_metadata import (
     canonical_token_metadata_layout,
 )
@@ -153,6 +157,8 @@ class HFModelWrapper(nn.Module):
         meta_init: bool = False,
         language_model_only: bool = False,
         logprobs_chunk_size: int = 1024,
+        fp32_lm_head: bool = False,
+        fp32_head_chunk_rows: Optional[int] = None,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -160,6 +166,10 @@ class HFModelWrapper(nn.Module):
         self.sequence_parallel_size = sequence_parallel_size
         self.attn_implementation = "flash_attention_2" if use_flash_attention_2 else "sdpa"
         self.remove_microbatch_padding = remove_microbatch_padding
+        self.fp32_lm_head = bool(fp32_lm_head)
+        self.fp32_head_chunk_rows = (
+            int(fp32_head_chunk_rows) if fp32_head_chunk_rows is not None else Fp32HeadLogProbs.CHUNK_ROWS
+        )
         self.is_vlm = False
         if remove_microbatch_padding:
             assert (
@@ -400,62 +410,143 @@ class HFModelWrapper(nn.Module):
             if support_channels is not None:
                 support_channels = support_channels.slice_for_sequence_parallel(self.sequence_parallel_size)
 
-        if self.is_vlm:
-            # NOTE: transformers v5 introduced `mm_token_type_ids` to distinguish text
-            # vs. multimodal tokens, and expects it to be populated at tokenization.
-            # However, vLLM doesn't support transformers v5 yet so no mm_token_type_ids are
-            # returned. For now we populate it here for images (0 = text, 1 = image token).
-            if image_grid_thw is not None and mm_token_type_ids is None:
-                mm_token_type_ids = (sequences_fwd == self.model.config.image_token_id).long()
+        def _run_model():
+            if self.is_vlm:
+                # NOTE: transformers v5 introduced `mm_token_type_ids` to distinguish text
+                # vs. multimodal tokens, and expects it to be populated at tokenization.
+                # However, vLLM doesn't support transformers v5 yet so no mm_token_type_ids are
+                # returned. For now we populate it here for images (0 = text, 1 = image token).
+                mm_ids = mm_token_type_ids
+                if image_grid_thw is not None and mm_ids is None:
+                    mm_ids = (sequences_fwd == self.model.config.image_token_id).long()
 
-            vlm_kwargs = dict(
-                pixel_values=pixel_values,
-                image_grid_thw=image_grid_thw,
-            )
-            if mm_token_type_ids is not None:
-                vlm_kwargs["mm_token_type_ids"] = mm_token_type_ids
-            output = self.model(
-                sequences_fwd,
-                attention_mask=attention_mask_fwd,
-                position_ids=None,
-                **vlm_kwargs,
-            )
-        # NOTE (sumanthrh): Once we have position_ids, we don't need attention mask with flash attention.
-        elif self.remove_microbatch_padding and self.attn_implementation == "flash_attention_2":
-            # NOTE (sumanthrh): Don't use attention mask. position_ids is enough.
-            # Not using attention mask leads to higher perf since flash attention varlen func is enabled
-            output = self.model(sequences_fwd, attention_mask=None, position_ids=position_ids_fwd)
-        else:
-            output = self.model(sequences_fwd, attention_mask=attention_mask_fwd, position_ids=position_ids_fwd)
-
-        logits_BSV = output["logits"]
-        logits_BSV.div_(temperature)
+                vlm_kwargs = dict(
+                    pixel_values=pixel_values,
+                    image_grid_thw=image_grid_thw,
+                )
+                if mm_ids is not None:
+                    vlm_kwargs["mm_token_type_ids"] = mm_ids
+                return self.model(
+                    sequences_fwd,
+                    attention_mask=attention_mask_fwd,
+                    position_ids=None,
+                    **vlm_kwargs,
+                )
+            # NOTE (sumanthrh): Once we have position_ids, we don't need attention mask with flash attention.
+            if self.remove_microbatch_padding and self.attn_implementation == "flash_attention_2":
+                # NOTE (sumanthrh): Don't use attention mask. position_ids is enough.
+                # Not using attention mask leads to higher perf since flash attention varlen func is enabled
+                return self.model(sequences_fwd, attention_mask=None, position_ids=position_ids_fwd)
+            return self.model(sequences_fwd, attention_mask=attention_mask_fwd, position_ids=position_ids_fwd)
 
         support_entropy = None
-        if support_channels is not None:
-            # FSDP supplies unsharded, temperature-scaled logits.
-            support_scores = score_aligned_sample_support(
-                logits_BSV,
-                sequences_rolled,
-                support_channels.row_ids,
-                support_channels.loss_mask,
-                sample_support,
-                vocab_start_index=0,
-                vocab_end_index=logits_BSV.shape[-1],
-                tp_group=None,
+        if self.fp32_lm_head:
+            support_fn = None
+            if support_channels is not None:
+                def _score_support(hidden_states, weight, bias):
+                    return score_aligned_sample_support(
+                        hidden_states,
+                        sequences_rolled,
+                        support_channels.row_ids,
+                        support_channels.loss_mask,
+                        sample_support,
+                        vocab_start_index=0,
+                        vocab_end_index=weight.shape[0],
+                        tp_group=None,
+                        compute_entropy=compute_entropy,
+                        entropy_requires_grad=compute_entropy and entropy_requires_grad,
+                        lm_head_weight=weight,
+                        lm_head_bias=bias,
+                        fp32_accumulate=True,
+                        temperature=temperature,
+                        chunk_size=self.fp32_head_chunk_rows,
+                        centering_weight=centering_weight,
+                    )
+
+                support_fn = _score_support
+
+            with fp32_head_capture(
+                self.model,
+                target_ids=sequences_rolled,
+                temperature=temperature,
                 compute_entropy=compute_entropy,
                 entropy_requires_grad=compute_entropy and entropy_requires_grad,
-                centering_weight=centering_weight,
-            )
-            log_probs = support_scores.logprobs
-            support_entropy = support_scores.entropy
+                chunk_rows=self.fp32_head_chunk_rows,
+                support_fn=support_fn,
+            ) as capture:
+                output = _run_model()
+            if not capture.captured:
+                raise RuntimeError(
+                    "head_dtype=float32 enabled, but chunked Fp32HeadLogProbs was not invoked during model forward"
+                )
+            packed = output["logits"]
+            if support_channels is not None:
+                if packed.ndim != sequences_rolled.ndim + 1 or packed.shape[-1] != 4:
+                    raise RuntimeError(
+                        "head_dtype=float32 expected packed support scores with trailing dim 4, "
+                        f"got {tuple(packed.shape)}"
+                    )
+                base_scores = capture.support_scores
+                capture.support_scores = None
+                support_scores = replace(
+                    base_scores,
+                    logprobs=packed[..., 0],
+                    entropy=packed[..., 1] if base_scores.entropy is not None else None,
+                    centering_term=packed[..., 2] if base_scores.centering_term is not None else None,
+                    centering_term_negative=(
+                        packed[..., 3] if base_scores.centering_term_negative is not None else None
+                    ),
+                )
+                log_probs = support_scores.logprobs
+                support_entropy = support_scores.entropy
+            else:
+                if (
+                    packed.ndim != sequences_rolled.ndim + 1
+                    or packed.shape[-1] != 2
+                    or packed.dtype != torch.float32
+                ):
+                    raise RuntimeError(
+                        "head_dtype=float32 requires float32 packed (log_probs, entropy) output "
+                        f"with shape (*prefix, 2), got shape={tuple(packed.shape)} dtype={packed.dtype}"
+                    )
+                log_probs = packed[..., 0]
+                if compute_entropy:
+                    raw_ent = packed[..., 1] if capture.has_entropy else None
+                    if not entropy_requires_grad and raw_ent is not None:
+                        raw_ent = raw_ent.detach()
+                    padding_mask = None if self.remove_microbatch_padding else attention_mask_fwd
+                    if padding_mask is not None and raw_ent is not None:
+                        raw_ent = raw_ent * padding_mask.to(dtype=raw_ent.dtype)
+                    support_entropy = raw_ent
         else:
-            # NOTE: this is slightly inaccurate with sample packing because last token from nth seq -> first token of n+1th seq loss is added.
-            log_probs = logprobs_from_logits(
-                logits_BSV,
-                sequences_rolled,
-                inplace_backward=True,
-            )
+            output = _run_model()
+            logits_BSV = output["logits"]
+            logits_BSV.div_(temperature)
+
+            if support_channels is not None:
+                # FSDP supplies unsharded, temperature-scaled logits.
+                support_scores = score_aligned_sample_support(
+                    logits_BSV,
+                    sequences_rolled,
+                    support_channels.row_ids,
+                    support_channels.loss_mask,
+                    sample_support,
+                    vocab_start_index=0,
+                    vocab_end_index=logits_BSV.shape[-1],
+                    tp_group=None,
+                    compute_entropy=compute_entropy,
+                    entropy_requires_grad=compute_entropy and entropy_requires_grad,
+                    centering_weight=centering_weight,
+                )
+                log_probs = support_scores.logprobs
+                support_entropy = support_scores.entropy
+            else:
+                # NOTE: this is slightly inaccurate with sample packing because last token from nth seq -> first token of n+1th seq loss is added.
+                log_probs = logprobs_from_logits(
+                    logits_BSV,
+                    sequences_rolled,
+                    inplace_backward=True,
+                )
 
         batch_size, seqlen = attention_mask.shape
 

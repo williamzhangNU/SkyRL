@@ -10,7 +10,9 @@ from transformers import AutoConfig
 from skyrl.backends.skyrl_train.distributed.dispatch import WorkerOutput
 from skyrl.backends.skyrl_train.distributed.fsdp_strategy import FSDPStrategy
 from skyrl.backends.skyrl_train.distributed.fsdp_utils import (
+    enable_fp32_lm_head,
     freeze_vision_modules,
+    normalize_head_dtype,
     should_use_meta_init,
 )
 from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import (
@@ -67,6 +69,7 @@ class FSDPPolicyWorkerBase(PolicyWorkerBase):
         use_meta = should_use_meta_init(
             use_meta_tensor=not model_config.tie_word_embeddings, mesh=self.strategy.device_mesh
         )
+        use_fp32_lm_head = normalize_head_dtype(self.cfg.policy.head_dtype) == "float32"
 
         wrapped_model = HFModelWrapper(
             model_path,
@@ -88,6 +91,8 @@ class FSDPPolicyWorkerBase(PolicyWorkerBase):
             meta_init=use_meta,
             language_model_only=self.cfg.policy.language_model_only,
             logprobs_chunk_size=self.cfg.logprobs_chunk_size,
+            fp32_lm_head=use_fp32_lm_head,
+            fp32_head_chunk_rows=self.cfg.logprobs_chunk_size,
         )
         self._seq_parallel_monkey_patch(model=wrapped_model.model)
 
@@ -98,6 +103,9 @@ class FSDPPolicyWorkerBase(PolicyWorkerBase):
 
         if self.cfg.policy.freeze_vision:
             freeze_vision_modules(wrapped_model.model)
+
+        if use_fp32_lm_head:
+            enable_fp32_lm_head(wrapped_model.model, chunk_rows=self.cfg.logprobs_chunk_size)
 
         self.model, self.optimizer, self.scheduler = strategy.prepare(
             (wrapped_model, None, None),
@@ -347,6 +355,7 @@ class FSDPRefWorkerBase(RefWorkerBase):
         use_meta = should_use_meta_init(
             use_meta_tensor=not model_config.tie_word_embeddings, mesh=self.strategy.device_mesh
         )
+        use_fp32_lm_head = normalize_head_dtype(self.cfg.policy.head_dtype) == "float32"
 
         wrapped_model = HFModelWrapper(
             model_path,
@@ -358,8 +367,13 @@ class FSDPRefWorkerBase(RefWorkerBase):
             meta_init=use_meta,
             language_model_only=self.cfg.ref.language_model_only,
             logprobs_chunk_size=self.cfg.logprobs_chunk_size,
+            fp32_lm_head=use_fp32_lm_head,
+            fp32_head_chunk_rows=self.cfg.logprobs_chunk_size,
         )
         self._seq_parallel_monkey_patch(model=wrapped_model.model)
+
+        if use_fp32_lm_head:
+            enable_fp32_lm_head(wrapped_model.model, chunk_rows=self.cfg.logprobs_chunk_size)
 
         self.model = strategy.prepare(wrapped_model)
         self.model.eval()

@@ -1212,6 +1212,8 @@ class PolicyWorkerBase(Worker):
         # The FSDP forward returns logit positions, so action t is scored one column earlier.
         action_positions = slice(-num_actions - 1, -1)
 
+        need_entropy = resolved_loss_name != PolicyLossType.CROSS_ENTROPY
+
         # TODO (sumanthrh): don't think this does anything for fsdp rn because autocast happens internally
         with torch.autocast(dtype=torch.bfloat16, device_type="cuda"):
             # actor loss
@@ -1221,8 +1223,8 @@ class PolicyWorkerBase(Worker):
                 attention_mask=attention_mask,
                 temperature=self.cfg.algorithm.temperature,
                 return_output=True,
-                compute_entropy=True,
-                entropy_requires_grad=self.cfg.algorithm.use_entropy_loss,
+                compute_entropy=need_entropy,
+                entropy_requires_grad=need_entropy and self.cfg.algorithm.use_entropy_loss,
                 pixel_values=experience.pixel_values,
                 image_grid_thw=experience.image_grid_thw,
                 sample_support=experience.rollout_sample_support if sample_support_replay else None,

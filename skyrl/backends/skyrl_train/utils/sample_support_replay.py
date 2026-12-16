@@ -136,45 +136,84 @@ def _project_pair_chunk(
     row_ids: torch.Tensor,
     token_ids: torch.Tensor,
     temperature: float,
+    bias: torch.Tensor | None = None,
+    fp32_accumulate: bool = False,
 ) -> torch.Tensor:
     """Score one bounded block of ``(token position, vocab row)`` candidate pairs."""
-    selected_hidden = hidden.index_select(0, row_ids).to(weight.dtype)
+    selected_hidden = hidden.index_select(0, row_ids)
     selected_weight = weight.index_select(0, token_ids)
-    return (selected_hidden * selected_weight).sum(dim=-1) / temperature
+    if fp32_accumulate:
+        dot = (selected_hidden.float() * selected_weight.float()).sum(dim=-1)
+        if bias is not None:
+            dot = dot + bias.index_select(0, token_ids).float()
+        return dot / temperature
+    dot = (selected_hidden.to(weight.dtype) * selected_weight).sum(dim=-1)
+    if bias is not None:
+        dot = dot + bias.index_select(0, token_ids).to(dot.dtype)
+    return dot / temperature
 
 
 class _ChunkedCandidateProjection(torch.autograd.Function):
     """Selected LM-head projection that never retains a ``[pairs, hidden]`` activation."""
 
     @staticmethod
-    def forward(ctx, hidden, weight, row_ids, token_ids, temperature, chunk_size):
-        ctx.save_for_backward(hidden, weight, row_ids, token_ids)
+    def forward(ctx, hidden, weight, bias, row_ids, token_ids, temperature, chunk_size, fp32_accumulate):
+        has_bias = bias is not None
+        saved_bias = bias if has_bias else hidden.new_empty(0)
+        ctx.save_for_backward(hidden, weight, saved_bias, row_ids, token_ids)
+        ctx.has_bias = has_bias
         ctx.temperature = temperature
         ctx.chunk_size = chunk_size
+        ctx.fp32_accumulate = bool(fp32_accumulate)
         output = torch.empty(token_ids.shape, dtype=torch.float32, device=hidden.device)
         for start in range(0, token_ids.numel(), chunk_size):
             end = min(start + chunk_size, token_ids.numel())
-            projected = _project_pair_chunk(hidden, weight, row_ids[start:end], token_ids[start:end], temperature)
+            projected = _project_pair_chunk(
+                hidden,
+                weight,
+                row_ids[start:end],
+                token_ids[start:end],
+                temperature,
+                bias=bias,
+                fp32_accumulate=ctx.fp32_accumulate,
+            )
             output[start:end] = projected.to(torch.float32)
         return output
 
     @staticmethod
     def backward(ctx, grad_output):
-        hidden, weight, row_ids, token_ids = ctx.saved_tensors
+        hidden, weight, saved_bias, row_ids, token_ids = ctx.saved_tensors
+        bias = saved_bias if ctx.has_bias else None
         grad_hidden = torch.zeros_like(hidden) if ctx.needs_input_grad[0] else None
         grad_weight = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
+        grad_bias = torch.zeros_like(bias) if (bias is not None and ctx.needs_input_grad[2]) else None
         for start in range(0, token_ids.numel(), ctx.chunk_size):
             end = min(start + ctx.chunk_size, token_ids.numel())
             chunk_rows = row_ids[start:end]
             chunk_tokens = token_ids[start:end]
-            chunk_grad = grad_output[start:end].to(weight.dtype) / ctx.temperature
-            if grad_hidden is not None:
-                hidden_contribution = chunk_grad.unsqueeze(1) * weight.index_select(0, chunk_tokens)
-                grad_hidden.index_add_(0, chunk_rows, hidden_contribution.to(hidden.dtype))
-            if grad_weight is not None:
-                selected_hidden = hidden.index_select(0, chunk_rows).to(weight.dtype)
-                grad_weight.index_add_(0, chunk_tokens, chunk_grad.unsqueeze(1) * selected_hidden)
-        return grad_hidden, grad_weight, None, None, None, None
+            if ctx.fp32_accumulate:
+                chunk_grad_f = grad_output[start:end].float() / ctx.temperature
+                if grad_bias is not None:
+                    grad_bias.index_add_(0, chunk_tokens, chunk_grad_f.to(grad_bias.dtype))
+                if grad_hidden is not None:
+                    hidden_contribution = chunk_grad_f.unsqueeze(1) * weight.index_select(0, chunk_tokens).float()
+                    grad_hidden.index_add_(0, chunk_rows, hidden_contribution.to(hidden.dtype))
+                if grad_weight is not None:
+                    selected_hidden = hidden.index_select(0, chunk_rows).float()
+                    grad_weight.index_add_(
+                        0, chunk_tokens, (chunk_grad_f.unsqueeze(1) * selected_hidden).to(grad_weight.dtype)
+                    )
+            else:
+                chunk_grad = grad_output[start:end].to(weight.dtype) / ctx.temperature
+                if grad_bias is not None:
+                    grad_bias.index_add_(0, chunk_tokens, chunk_grad.to(grad_bias.dtype))
+                if grad_hidden is not None:
+                    hidden_contribution = chunk_grad.unsqueeze(1) * weight.index_select(0, chunk_tokens)
+                    grad_hidden.index_add_(0, chunk_rows, hidden_contribution.to(hidden.dtype))
+                if grad_weight is not None:
+                    selected_hidden = hidden.index_select(0, chunk_rows).to(weight.dtype)
+                    grad_weight.index_add_(0, chunk_tokens, chunk_grad.unsqueeze(1) * selected_hidden)
+        return grad_hidden, grad_weight, grad_bias, None, None, None, None, None
 
 
 def _project_candidate_pairs(
@@ -184,6 +223,9 @@ def _project_candidate_pairs(
     lm_head_weight: torch.Tensor,
     temperature: float,
     chunk_size: int | None,
+    *,
+    lm_head_bias: torch.Tensor | None = None,
+    fp32_accumulate: bool = False,
 ) -> torch.Tensor:
     """Project selected ``(token position, vocab row)`` pairs in bounded chunks."""
     if token_ids.numel() == 0:
@@ -191,22 +233,34 @@ def _project_candidate_pairs(
     pair_chunk_size = token_ids.numel() if chunk_size is None else chunk_size
     if pair_chunk_size <= 0:
         raise ValueError(f"candidate projection chunk size must be positive, got {pair_chunk_size}")
-    if torch.is_grad_enabled() and (hidden.requires_grad or lm_head_weight.requires_grad):
+    if torch.is_grad_enabled() and (
+        hidden.requires_grad or lm_head_weight.requires_grad or (lm_head_bias is not None and lm_head_bias.requires_grad)
+    ):
         # A plain loop retains every selected chunk for backward. The custom backward reselects
         # one chunk at a time, so peak candidate-pair storage stays at the chunk bound.
         return _ChunkedCandidateProjection.apply(
             hidden,
             lm_head_weight,
+            lm_head_bias,
             row_ids,
             token_ids,
             temperature,
             pair_chunk_size,
+            fp32_accumulate,
         )
 
     output = torch.empty(token_ids.shape, dtype=torch.float32, device=hidden.device)
     for start in range(0, token_ids.numel(), pair_chunk_size):
         end = min(start + pair_chunk_size, token_ids.numel())
-        projected = _project_pair_chunk(hidden, lm_head_weight, row_ids[start:end], token_ids[start:end], temperature)
+        projected = _project_pair_chunk(
+            hidden,
+            lm_head_weight,
+            row_ids[start:end],
+            token_ids[start:end],
+            temperature,
+            bias=lm_head_bias,
+            fp32_accumulate=fp32_accumulate,
+        )
         output[start:end] = projected.to(torch.float32)
     return output
 
@@ -331,6 +385,8 @@ def _member_logits(
     vocab_start_index: int,
     vocab_end_index: int,
     lm_head_weight: torch.Tensor | None,
+    lm_head_bias: torch.Tensor | None = None,
+    fp32_accumulate: bool = False,
     temperature: float,
     chunk_size: int | None,
 ) -> torch.Tensor:
@@ -349,7 +405,14 @@ def _member_logits(
                 f"[{vocab_start_index}, {vocab_end_index})"
             )
         local_values = _project_candidate_pairs(
-            flat_source, rows.local_positions, local_ids, lm_head_weight, temperature, chunk_size
+            flat_source,
+            rows.local_positions,
+            local_ids,
+            lm_head_weight,
+            temperature,
+            chunk_size,
+            lm_head_bias=lm_head_bias,
+            fp32_accumulate=fp32_accumulate,
         )
     # A vocabulary shard that owns no member of this microbatch would otherwise leave the backward
     # graph entirely -- `_project_candidate_pairs` short-circuits an empty pair list -- and both
@@ -358,6 +421,8 @@ def _member_logits(
     connect = flat_source.reshape(-1)[:1].sum() * 0.0
     if lm_head_weight is not None:
         connect = connect + lm_head_weight.reshape(-1)[:1].sum() * 0.0
+    if lm_head_bias is not None:
+        connect = connect + lm_head_bias.reshape(-1)[:1].sum() * 0.0
     return local_values + connect.to(local_values.dtype)
 
 
@@ -505,6 +570,8 @@ def sample_support_scores(
     compute_entropy: bool = False,
     entropy_requires_grad: bool = False,
     lm_head_weight: torch.Tensor | None = None,
+    lm_head_bias: torch.Tensor | None = None,
+    fp32_accumulate: bool = False,
     temperature: float = 1.0,
     chunk_size: int | None = None,
     centering_weight: MemberWeight | None = None,
@@ -549,6 +616,8 @@ def sample_support_scores(
         vocab_start_index=vocab_start_index,
         vocab_end_index=vocab_end_index,
         lm_head_weight=lm_head_weight,
+        lm_head_bias=lm_head_bias,
+        fp32_accumulate=fp32_accumulate,
         temperature=temperature,
         chunk_size=chunk_size,
     )
@@ -594,6 +663,8 @@ def score_aligned_sample_support(
     compute_entropy: bool = False,
     entropy_requires_grad: bool = False,
     lm_head_weight: torch.Tensor | None = None,
+    lm_head_bias: torch.Tensor | None = None,
+    fp32_accumulate: bool = False,
     temperature: float = 1.0,
     chunk_size: int | None = None,
     centering_weight: MemberWeight | None = None,
@@ -610,6 +681,8 @@ def score_aligned_sample_support(
         compute_entropy=compute_entropy,
         entropy_requires_grad=entropy_requires_grad,
         lm_head_weight=lm_head_weight,
+        lm_head_bias=lm_head_bias,
+        fp32_accumulate=fp32_accumulate,
         temperature=temperature if lm_head_weight is not None else 1.0,
         chunk_size=chunk_size,
         centering_weight=centering_weight,
