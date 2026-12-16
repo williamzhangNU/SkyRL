@@ -279,6 +279,12 @@ class FSDPConfig(BaseConfig):
     mixed_precision: Optional[MixedPrecisionConfig] = None
     # specify wrap policy as a dict with `transformer_layer_cls_to_wrap` key for custom module based wrapping
     wrap_policy: dict = field(default_factory=dict)
+    fp32_modules: List[str] = field(default_factory=list)
+    """Submodule or direct-parameter name patterns (e.g. ``["model.visual", "A_log"]``) to keep in FP32
+    under FSDP2 mixed precision and weight sync. Matched module subtrees disable outer autocast during
+    forward; matched direct parameters outside FP32 subtrees (e.g. ``A_log`` on ``linear_attn``) are
+    excluded from BF16 casting via ``fully_shard(..., ignored_params=...)`` with optimizer-step grad
+    all-reduce and separate optimizer param groups so parent modules stay on the global BF16 policy."""
 
 
 # ---------------------------------------------------------------------------

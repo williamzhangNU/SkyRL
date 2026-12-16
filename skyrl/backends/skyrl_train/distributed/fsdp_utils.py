@@ -15,8 +15,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections import OrderedDict
+import contextlib
+import copy
+import functools
 import logging
+from collections import OrderedDict
 from typing import Union
 
 import torch
@@ -225,6 +228,7 @@ def fsdp2_load_full_state_dict(model: torch.nn.Module, full_sd: dict, cpu_offloa
         # broken for FSDP2 but we leave the request explicit so a future fix
         # has an obvious hook.
         offload_fsdp2_model_to_cpu(model)
+    _materialize_ignored_fp32_params(model, target_device=_ignored_param_device(model))
     return model
 
 
@@ -262,6 +266,215 @@ def fsdp2_get_full_state_dict(model: torch.nn.Module, cpu_offload=True, rank0_on
     return state_dict
 
 
+def _matches_fp32_name(name: str, pattern: str) -> bool:
+    p = pattern.strip(".")
+    if not p or not name:
+        return False
+    return name == p or name.endswith("." + p)
+
+
+def _matches_fp32_subtree(name: str, pattern: str) -> bool:
+    p = pattern.strip(".")
+    if not p or not name:
+        return False
+    return name == p or name.startswith(p + ".") or name.endswith("." + p) or f".{p}." in name
+
+
+def _matched_fp32_params(name: str, module: nn.Module, patterns: list[str]) -> tuple[set[str], list[tuple[str, nn.Parameter]]]:
+    matched: set[str] = set()
+    params: list[tuple[str, nn.Parameter]] = []
+    for pname, param in module.named_parameters(recurse=False):
+        full_pname = f"{name}.{pname}" if name else pname
+        hit = False
+        for pat in patterns:
+            if _matches_fp32_name(full_pname, pat):
+                matched.add(pat)
+                hit = True
+        if hit:
+            params.append((pname, param))
+    return matched, params
+
+
+def _ignored_param_device(model: nn.Module, mesh: DeviceMesh | None = None) -> torch.device:
+    if mesh is not None and getattr(mesh, "device_type", None) == "cuda":
+        return torch.device("cuda", torch.cuda.current_device())
+    if mesh is not None and getattr(mesh, "device_type", None) == "cpu":
+        return torch.device("cpu")
+    from torch.distributed.tensor import DTensor
+
+    for p in model.parameters():
+        if isinstance(p, DTensor) and not p.is_meta:
+            return p.device
+    if torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    for p in model.parameters():
+        if not p.is_meta:
+            return p.device
+    return torch.device("cpu")
+
+
+def _materialize_ignored_fp32_params(model: nn.Module, target_device: torch.device | None = None) -> set[nn.Parameter]:
+    """Ensure FSDP2-ignored FP32 parameters are materialized on ``target_device``."""
+    ignored: set[nn.Parameter] = set()
+    for mod in model.modules():
+        pnames = getattr(mod, "_skyrl_ignored_fp32_params", None)
+        if not pnames:
+            continue
+        for pname in sorted(pnames):
+            p = mod._parameters.get(pname)
+            if p is None:
+                continue
+            if target_device is not None and p.device != target_device:
+                if p.is_meta:
+                    p = nn.Parameter(
+                        torch.empty(p.shape, dtype=p.dtype, device=target_device),
+                        requires_grad=p.requires_grad,
+                    )
+                    mod._parameters[pname] = p
+                else:
+                    p.data = p.data.to(target_device)
+            ignored.add(p)
+    return ignored
+
+
+def fsdp2_optimizer_param_groups(model: nn.Module):
+    """Split DTensor and plain Tensor parameters into separate param groups when both are present.
+
+    On CUDA, ``AdamW`` defaults to ``foreach=True``, which raises a mixed Tensor/DTensor error when
+    FSDP2-sharded ``DTensor`` parameters share a param group with ``ignored_params`` plain tensors.
+    """
+    from torch.distributed.tensor import DTensor
+
+    params = list(model.parameters())
+    dt_params = [p for p in params if isinstance(p, DTensor)]
+    loc_params = [p for p in params if not isinstance(p, DTensor)]
+    if dt_params and loc_params:
+        return [{"params": dt_params}, {"params": loc_params}]
+    return params
+
+
+def fsdp2_all_reduce_ignored_fp32_grads_(model: nn.Module) -> None:
+    """All-reduce gradients of FSDP2-ignored FP32 parameters once per optimizer step.
+
+    Runs outside backward in deterministic module/parameter order so it never races with FSDP2
+    NCCL collectives, stays compatible with 2D HSDP gradient accumulation, and safely handles
+    parameters whose gradient is ``None`` on a subset of ranks.
+    """
+    if not dist.is_initialized() or dist.get_world_size() <= 1:
+        return
+    with torch.no_grad():
+        ignored: list[nn.Parameter] = []
+        seen: set[int] = set()
+        for _, mod in model.named_modules():
+            pnames = getattr(mod, "_skyrl_ignored_fp32_params", None)
+            if not pnames:
+                continue
+            for pname in sorted(pnames):
+                p = mod._parameters.get(pname)
+                if p is not None and p.requires_grad and id(p) not in seen:
+                    seen.add(id(p))
+                    ignored.append(p)
+        if not ignored:
+            return
+
+        world_size = dist.get_world_size()
+        reduce_device = (
+            torch.device("cuda", torch.cuda.current_device())
+            if dist.get_backend() == "nccl"
+            else ignored[0].device
+        )
+        flags = torch.tensor(
+            [1 if p.grad is not None else 0 for p in ignored],
+            dtype=torch.int32,
+            device=reduce_device,
+        )
+        dist.all_reduce(flags, op=dist.ReduceOp.SUM)
+        active = [p for p, count in zip(ignored, flags.tolist()) if count > 0]
+        if not active:
+            return
+
+        buckets: dict[tuple[torch.device, torch.dtype], list[nn.Parameter]] = {}
+        for p in active:
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+            buckets.setdefault((p.grad.device, p.grad.dtype), []).append(p)
+
+        for (dev, _), group in sorted(buckets.items(), key=lambda kv: (str(kv[0][0]), str(kv[0][1]))):
+            flat = torch.cat([p.grad.reshape(-1) for p in group])
+            if dev != reduce_device:
+                flat_dev = flat.to(reduce_device)
+                dist.all_reduce(flat_dev, op=dist.ReduceOp.SUM)
+                flat_dev.div_(world_size)
+                flat = flat_dev.to(dev)
+            else:
+                dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+                flat.div_(world_size)
+            offset = 0
+            for p in group:
+                numel = p.grad.numel()
+                p.grad.copy_(flat[offset : offset + numel].view_as(p.grad))
+                offset += numel
+
+
+def _disable_autocast_forward(module: nn.Module) -> None:
+    """Wrap ``module.forward`` so active CUDA/CPU autocast contexts are disabled inside FP32 subtrees."""
+    orig_forward = module.forward
+    if getattr(orig_forward, "_skyrl_fp32_autocast_disabled", False):
+        return
+
+    @functools.wraps(orig_forward)
+    def _fp32_forward(*args, **kwargs):
+        with contextlib.ExitStack() as stack:
+            for dev_type in ("cuda", "cpu"):
+                if torch.is_autocast_enabled(dev_type):
+                    stack.enter_context(torch.autocast(device_type=dev_type, enabled=False))
+            return orig_forward(*args, **kwargs)
+
+    _fp32_forward._skyrl_fp32_autocast_disabled = True
+    module.forward = _fp32_forward
+
+
+def _fallback_fp32_flash_attn_to_sdpa(
+    module: nn.Module,
+    non_fp32_config_ids: set[int],
+    cloned_configs: dict[int, object],
+) -> int:
+    """Switch FlashAttention configs inside an FP32 module subtree to ``sdpa``.
+
+    FlashAttention kernels only accept fp16/bf16 tensors and fail when an FP32
+    subtree runs with autocast disabled. Subtree-exclusive configs (such as a
+    VLM ``vision_config``) are updated in place; configs shared with modules
+    outside FP32 subtrees are shallow-copied first so parent/text layers keep
+    FlashAttention.
+    """
+    switched = 0
+    for sub in module.modules():
+        cfg = getattr(sub, "config", None)
+        if cfg is None:
+            continue
+        attn_impl = getattr(cfg, "_attn_implementation", None)
+        if not (isinstance(attn_impl, str) and attn_impl.startswith("flash_attention")):
+            continue
+        cfg_id = id(cfg)
+        shares_outside = cfg_id in non_fp32_config_ids or any(
+            id(getattr(cfg, key, None)) in non_fp32_config_ids for key in getattr(cfg, "sub_configs", ())
+        )
+        if shares_outside:
+            cloned = cloned_configs.get(cfg_id)
+            if cloned is None:
+                cloned = copy.copy(cfg)
+                if hasattr(cloned, "_attn_implementation_internal"):
+                    cloned._attn_implementation_internal = "sdpa"
+                else:
+                    cloned._attn_implementation = "sdpa"
+                cloned_configs[cfg_id] = cloned
+            sub.config = cloned
+        else:
+            cfg._attn_implementation = "sdpa"
+        switched += 1
+    return switched
+
+
 def apply_fsdp2(model, fsdp_kwargs, config: Union[FSDPConfig, DictConfig]):
     """model: AutoModelForCausalLM"""
     assert CPUOffloadPolicy is not None, "PyTorch version >= 2.4 is required for using fully_shard API (FSDP2)"
@@ -279,20 +492,125 @@ def apply_fsdp2(model, fsdp_kwargs, config: Union[FSDPConfig, DictConfig]):
 
     assert len(fsdp_transformer_layer_cls_to_wrap) > 0 and fsdp_transformer_layer_cls_to_wrap[0] is not None
 
-    modules = []
-    for name, module in model.named_modules():
-        if module.__class__.__name__ in fsdp_transformer_layer_cls_to_wrap or (
-            isinstance(module, nn.Embedding) and not model.config.tie_word_embeddings
-        ):
-            modules.append(module)
+    raw_fp32_patterns = list(getattr(config, "fp32_modules", None) or ())
+    fp32_patterns: list[str] = []
+    for raw_pat in raw_fp32_patterns:
+        pat = str(raw_pat).strip(".")
+        if not pat:
+            raise ValueError(f"FSDP2 fp32_modules contains an empty pattern: {raw_fp32_patterns!r}")
+        fp32_patterns.append(pat)
 
-    for idx, module in enumerate(modules):
-        fully_shard(module, **fsdp_kwargs)
-    fully_shard(model, **fsdp_kwargs)  # fsdp2 will not reshard_after_forward for root module
+    fp32_module_kwargs = None
+    if fp32_patterns:
+        fp32_module_mp_policy = MixedPrecisionPolicy(
+            param_dtype=torch.float32,
+            reduce_dtype=torch.float32,
+        )
+        fp32_module_kwargs = {**fsdp_kwargs, "mp_policy": fp32_module_mp_policy}
+
+    matched_patterns: set[str] = set()
+    named_targets: list[tuple[str, nn.Module, str | None]] = []
+    ignored_param_owners: list[tuple[nn.Module, str]] = []
+    for name, module in model.named_modules():
+        if not name:
+            continue
+        is_default_wrap = module.__class__.__name__ in fsdp_transformer_layer_cls_to_wrap or (
+            isinstance(module, nn.Embedding) and not model.config.tie_word_embeddings
+        )
+        mod_hits = [pat for pat in fp32_patterns if _matches_fp32_name(name, pat)] if fp32_patterns else []
+        param_hits, matched_params = (
+            _matched_fp32_params(name, module, fp32_patterns) if fp32_patterns else (set(), [])
+        )
+        matched_patterns.update(mod_hits)
+        matched_patterns.update(param_hits)
+
+        is_direct_mod_hit = bool(mod_hits)
+        in_fp32_subtree = bool(fp32_patterns) and (
+            is_direct_mod_hit or any(_matches_fp32_subtree(name, pat) for pat in fp32_patterns)
+        )
+        if matched_params and not in_fp32_subtree:
+            for pname, _ in matched_params:
+                ignored_param_owners.append((module, pname))
+        if is_default_wrap or is_direct_mod_hit:
+            named_targets.append((name, module, "module" if in_fp32_subtree else None))
+
+    root_param_hits, root_matched_params = (
+        _matched_fp32_params("", model, fp32_patterns) if fp32_patterns else (set(), [])
+    )
+    matched_patterns.update(root_param_hits)
+    for pname, _ in root_matched_params:
+        ignored_param_owners.append((model, pname))
+
+    if fp32_patterns:
+        unmatched = [pat for pat in fp32_patterns if pat not in matched_patterns]
+        if unmatched:
+            raise ValueError(
+                f"FSDP2 fp32_modules pattern(s) {unmatched!r} matched 0 modules or parameters "
+                f"(configured fp32_modules={fp32_patterns!r})."
+            )
+        # Wrap deepest modules first so nested FP32 units (e.g. visual blocks) are sharded before parents.
+        named_targets.sort(key=lambda item: item[0].count("."), reverse=True)
+
+    ignored_fp32_params: set[nn.Parameter] = set()
+    if ignored_param_owners:
+        for owner_mod, pname in ignored_param_owners:
+            owner_set = getattr(owner_mod, "_skyrl_ignored_fp32_params", None)
+            if owner_set is None:
+                owner_set = set()
+                owner_mod._skyrl_ignored_fp32_params = owner_set
+            owner_set.add(pname)
+        ignored_fp32_params = _materialize_ignored_fp32_params(
+            model, target_device=_ignored_param_device(model, fsdp_kwargs.get("mesh"))
+        )
+
+    base_kwargs = {**fsdp_kwargs, "ignored_params": ignored_fp32_params} if ignored_fp32_params else fsdp_kwargs
+    if fp32_module_kwargs is not None and ignored_fp32_params:
+        fp32_module_kwargs = {**fp32_module_kwargs, "ignored_params": ignored_fp32_params}
+
+    non_fp32_config_ids: set[int] = set()
+    cloned_configs: dict[int, object] = {}
+    if fp32_patterns:
+        fp32_subtree_mod_ids = {
+            id(sub)
+            for _, mod, fp32_mode in named_targets
+            if fp32_mode == "module"
+            for sub in mod.modules()
+        }
+        for mod in model.modules():
+            if id(mod) not in fp32_subtree_mod_ids:
+                mod_cfg = getattr(mod, "config", None)
+                if mod_cfg is not None:
+                    non_fp32_config_ids.add(id(mod_cfg))
+
+    fp32_module_count = 0
+    fp32_fa_fallback_count = 0
+    for _, module, fp32_mode in named_targets:
+        if fp32_mode == "module" and fp32_module_kwargs is not None:
+            fully_shard(module, **fp32_module_kwargs)
+            _disable_autocast_forward(module)
+            fp32_fa_fallback_count += _fallback_fp32_flash_attn_to_sdpa(
+                module, non_fp32_config_ids, cloned_configs
+            )
+            fp32_module_count += 1
+        else:
+            fully_shard(module, **base_kwargs)
+
+    fully_shard(model, **base_kwargs)  # fsdp2 will not reshard_after_forward for root module
+
+    if fp32_patterns:
+        logger.info(
+            "FSDP2 fp32_modules=%s: wrapped %d module subtree(s) (autocast disabled, %d FlashAttention "
+            "config(s) switched to sdpa) and kept %d direct parameter(s) in native FP32 via ignored_params.",
+            fp32_patterns,
+            fp32_module_count,
+            fp32_fa_fallback_count,
+            len(ignored_fp32_params),
+        )
 
 
 def fsdp2_clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinite=False, foreach=None):
-    """torch.nn.utils.clip_grad_norm_ can't run on cpu parameter DTensor"""
+    """torch.nn.utils.clip_grad_norm_ can't run on cpu parameter DTensor or mixed DTensor/Tensor grads"""
+    from torch.distributed.tensor import DTensor
     from torch.nn.utils.clip_grad import _clip_grads_with_norm_, _get_total_norm
 
     if isinstance(parameters, torch.Tensor):
@@ -300,9 +618,29 @@ def fsdp2_clip_grad_norm_(parameters, max_norm, norm_type=2.0, error_if_nonfinit
     else:
         # prevent generators from being exhausted
         parameters = list(parameters)
+    dt_params = [p for p in parameters if p.grad is not None and isinstance(p.grad, DTensor)]
+    loc_params = [p for p in parameters if p.grad is not None and not isinstance(p.grad, DTensor)]
+    if dt_params and loc_params:
+        dt_norm = _get_total_norm([p.grad for p in dt_params], norm_type, False, foreach)
+        if hasattr(dt_norm, "full_tensor"):
+            dt_norm = dt_norm.full_tensor()
+        loc_norm = _get_total_norm([p.grad for p in loc_params], norm_type, False, foreach)
+        total_norm = torch.linalg.vector_norm(
+            torch.stack([dt_norm.float(), loc_norm.to(dt_norm.device).float()]), ord=norm_type
+        )
+        if error_if_nonfinite and torch.logical_or(total_norm.isnan(), total_norm.isinf()):
+            raise RuntimeError(
+                f"The total norm of order {norm_type} for gradients from `parameters` is non-finite, so it cannot be clipped."
+            )
+        if torch.cuda.is_available():
+            total_norm = total_norm.to(torch.cuda.current_device(), non_blocking=True)
+        _clip_grads_with_norm_(dt_params, max_norm, total_norm, foreach)
+        _clip_grads_with_norm_(loc_params, max_norm, total_norm.to(loc_params[0].grad.device), foreach)
+        return total_norm
     grads = [p.grad for p in parameters if p.grad is not None]
     total_norm = _get_total_norm(grads, norm_type, error_if_nonfinite, foreach)
-    total_norm = total_norm.to(torch.cuda.current_device(), non_blocking=True)
+    if torch.cuda.is_available():
+        total_norm = total_norm.to(torch.cuda.current_device(), non_blocking=True)
     _clip_grads_with_norm_(parameters, max_norm, total_norm, foreach)
     return total_norm
 

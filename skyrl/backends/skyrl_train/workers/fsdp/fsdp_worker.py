@@ -127,6 +127,7 @@ class FSDPPolicyWorkerBase(PolicyWorkerBase):
         CausalLM backbone into a vLLM multimodal namespace.
         """
         weight_prefix = get_inference_weight_prefix(self._is_multimodal_lm_only)
+        fp32_modules = getattr(self.cfg.policy.fsdp_config, "fp32_modules", None) or ()
         if backend == "sharded_rdt":
             # RDT pulls, so it needs the ownership + group channels its own
             # source subclass adds (see sharded_rdt/sharded_rdt_base.py).
@@ -134,11 +135,11 @@ class FSDPPolicyWorkerBase(PolicyWorkerBase):
                 make_fsdp_weight_source,
             )
 
-            return make_fsdp_weight_source(self.model.model, dtype, weight_prefix)
+            return make_fsdp_weight_source(self.model.model, dtype, weight_prefix, fp32_modules=fp32_modules)
 
         from skyrl.backends.skyrl_train.weight_sync.sources import FsdpWeightSource
 
-        return FsdpWeightSource(self.model.model, dtype, weight_prefix)
+        return FsdpWeightSource(self.model.model, dtype, weight_prefix, fp32_modules=fp32_modules)
 
     async def _save_lora_adapters_and_sync(
         self,

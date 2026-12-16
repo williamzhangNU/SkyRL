@@ -79,6 +79,15 @@ def is_megatron_draft_param(name: str) -> bool:
     return is_megatron_mtp_param(name) or name.endswith(_MEGATRON_SHARED_WITH_DRAFT)
 
 
+def _matches_fp32_key(key: str, patterns: Tuple[str, ...]) -> bool:
+    if not key or not patterns:
+        return False
+    for p in patterns:
+        if key == p or key.startswith(p + ".") or key.endswith("." + p) or f".{p}." in key:
+            return True
+    return False
+
+
 class FsdpWeightSource(WeightSource):
     """``WeightSource`` over an FSDP2-sharded HF model.
 
@@ -91,15 +100,30 @@ class FsdpWeightSource(WeightSource):
     Args:
         model: the inner HF module (``self.model.model`` on the worker), whose
             ``state_dict()`` keys are the names vLLM expects.
-        dtype: inference dtype. Both channels use it.
+        dtype: default inference dtype for unmatched parameters.
         weight_prefix: prepended to every name (``"language_model."`` when
             syncing a CausalLM backbone into a vLLM multimodal namespace).
+        fp32_modules: optional submodule or parameter name patterns (matching
+            ``FSDPConfig.fp32_modules``) whose floating-point weights must stay
+            in ``torch.float32`` on the wire instead of downcasting to ``dtype``.
     """
 
-    def __init__(self, model: torch.nn.Module, dtype: torch.dtype, weight_prefix: str = "") -> None:
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        dtype: torch.dtype,
+        weight_prefix: str = "",
+        fp32_modules: Optional[Iterable[str]] = None,
+    ) -> None:
         self._model = model
         self._dtype = dtype
         self._prefix = weight_prefix or ""
+        self._fp32_modules = tuple(str(p).strip(".") for p in (fp32_modules or ()) if str(p).strip("."))
+
+    def _param_dtype(self, raw_key: str, param: torch.Tensor) -> torch.dtype:
+        if param.is_floating_point() and _matches_fp32_key(raw_key, self._fp32_modules):
+            return torch.float32
+        return self._dtype
 
     @property
     def model(self) -> torch.nn.Module:
@@ -112,7 +136,10 @@ class FsdpWeightSource(WeightSource):
     @cached_property
     def metadata(self) -> List[ParamMeta]:
         sd = self._model.state_dict()
-        return [ParamMeta(f"{self._prefix}{key}", self._dtype, tuple(param.shape)) for key, param in sd.items()]
+        return [
+            ParamMeta(f"{self._prefix}{key}", self._param_dtype(key, param), tuple(param.shape))
+            for key, param in sd.items()
+        ]
 
     def iter_full(self) -> Iterator[Tuple[str, torch.Tensor]]:
         # The caller selects this rank's CUDA device before iterating; a worker
@@ -121,7 +148,8 @@ class FsdpWeightSource(WeightSource):
         for key, param in self._model.state_dict().items():
             if device is not None:
                 param = param.to(device, non_blocking=True)
-            full = materialize_full_tensor(param).to(self._dtype).detach().contiguous()
+            target_dtype = self._param_dtype(key, param)
+            full = materialize_full_tensor(param).to(target_dtype).detach().contiguous()
             yield f"{self._prefix}{key}", full
 
 

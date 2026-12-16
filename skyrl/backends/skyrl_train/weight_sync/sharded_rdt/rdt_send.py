@@ -17,7 +17,7 @@ import logging
 import os
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any, Iterator, List, Optional
+from typing import Any, Iterable, Iterator, List, Optional
 
 import torch
 from loguru import logger as _loguru
@@ -174,20 +174,31 @@ class RdtFsdpWeightSource(FsdpWeightSource, GroupedWeightSource):
     backends transfer any permutation identically, so they use the plain source.
     """
 
-    def __init__(self, model: Any, dtype: torch.dtype, weight_prefix: str = "") -> None:
-        super().__init__(model, dtype, weight_prefix)
+    def __init__(
+        self,
+        model: Any,
+        dtype: torch.dtype,
+        weight_prefix: str = "",
+        fp32_modules: Optional[Iterable[str]] = None,
+    ) -> None:
+        super().__init__(model, dtype, weight_prefix, fp32_modules=fp32_modules)
         sd = model.state_dict()
         prefix = weight_prefix or ""
         names = [f"{prefix}{key}" for key in sd.keys()]
         shapes = {f"{prefix}{key}": tuple(param.shape) for key, param in sd.items()}
+        dtypes = {f"{prefix}{key}": self._param_dtype(key, param) for key, param in sd.items()}
         idx = {n: i for i, n in enumerate(names)}
         order = [idx[n] for g in layerwise_groups(names) for n in g]
         self._names = [names[i] for i in order]
         self._shapes = [shapes[names[i]] for i in order]
+        self._dtypes = [dtypes[names[i]] for i in order]
 
     @cached_property
     def metadata(self) -> List[ParamMeta]:
-        return [ParamMeta(name, self._dtype, tuple(shape)) for name, shape in zip(self._names, self._shapes)]
+        return [
+            ParamMeta(name, param_dtype, tuple(shape))
+            for name, param_dtype, shape in zip(self._names, self._dtypes, self._shapes)
+        ]
 
     def iter_full(self) -> Iterator[tuple]:
         # The caller selects this rank's CUDA device before iterating; a worker
@@ -197,12 +208,12 @@ class RdtFsdpWeightSource(FsdpWeightSource, GroupedWeightSource):
         # The same handle metadata was built from, so names and gather match
         # what the consumer engine baked its plan over.
         sd = self.model.state_dict()
-        for name in self._names:
+        for name, target_dtype in zip(self._names, self._dtypes):
             raw = name[len(prefix) :] if prefix and name.startswith(prefix) else name
             param = sd[raw]
             if device is not None:
                 param = param.to(device, non_blocking=True)
-            yield name, materialize_full_tensor(param).to(self._dtype).detach().contiguous()
+            yield name, materialize_full_tensor(param).to(target_dtype).detach().contiguous()
 
 
 class RdtMegatronWeightSource(MegatronWeightSource, GroupedWeightSource):
@@ -1117,9 +1128,14 @@ class MegatronStackedWeightSource(GroupedWeightSource):
                 logger.info("[stacked-verify] layer %d: expert tensors match bridge export", layer)
 
 
-def make_fsdp_weight_source(model: Any, dtype: torch.dtype, weight_prefix: str = "") -> GroupedWeightSource:
+def make_fsdp_weight_source(
+    model: Any,
+    dtype: torch.dtype,
+    weight_prefix: str = "",
+    fp32_modules: Optional[Iterable[str]] = None,
+) -> GroupedWeightSource:
     """The RDT ``WeightSource`` for an FSDP policy model."""
-    return RdtFsdpWeightSource(model, dtype, weight_prefix)
+    return RdtFsdpWeightSource(model, dtype, weight_prefix, fp32_modules=fp32_modules)
 
 
 def make_megatron_weight_source(bridge: Any, module: Any, dtype: torch.dtype) -> GroupedWeightSource:

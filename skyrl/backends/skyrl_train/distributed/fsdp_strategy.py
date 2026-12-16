@@ -25,9 +25,11 @@ from skyrl.backends.skyrl_train.distributed.fsdp_utils import (
     PrecisionType,
     apply_fsdp2,
     create_device_mesh,
+    fsdp2_all_reduce_ignored_fp32_grads_,
     fsdp2_clip_grad_norm_,
     fsdp2_get_full_state_dict,
     fsdp2_load_full_state_dict,
+    fsdp2_optimizer_param_groups,
     load_fsdp2_model_to_gpu,
     load_fsdp_optimizer,
     offload_fsdp2_model_to_cpu,
@@ -162,6 +164,8 @@ class FSDPStrategy(DistributedStrategy):
         if isinstance(model, HFModelWrapper):
             model = model.model
 
+        fsdp2_all_reduce_ignored_fp32_grads_(model)
+
         if self.max_norm > 0:
             # NOTE (sumanthrh): All `grad_norm`s returned here are the original grad norms before clipping.
             if FSDPModule is not None and isinstance(model, FSDPModule):
@@ -261,7 +265,7 @@ class FSDPStrategy(DistributedStrategy):
         optim_config = self.optimizer_config
         if optim_config is not None:
             new_optimizer = optim.AdamW(
-                fsdp_module.parameters(),
+                fsdp2_optimizer_param_groups(fsdp_module),
                 lr=optim_config.lr,
                 betas=optim_config.adam_betas,
                 weight_decay=optim_config.weight_decay,
