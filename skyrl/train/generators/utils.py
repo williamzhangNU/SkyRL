@@ -293,6 +293,51 @@ def _last_step_only(
     return [v for v, last in zip(values, is_last_step) if last]
 
 
+_VISION_FIELDS = ("pixel_values", "image_grid_thw")
+
+
+def _zero_row_like(sample: Any) -> Any:
+    """Return a zero-row tensor/array matching `sample`'s trailing shape, dtype, and device."""
+    if hasattr(sample, "new_empty"):
+        return sample.new_empty((0, *sample.shape[1:]))
+    empty = sample[:0]
+    return empty.copy() if hasattr(empty, "copy") else empty
+
+
+def _concat_vision_fields(generator_outputs: List[GeneratorOutput], result: GeneratorOutput) -> None:
+    """Concatenate multimodal vision fields (`pixel_values`, `image_grid_thw`) across outputs.
+
+    When some outputs carry vision tensors and others omit them (or set them to None), backfill
+    the image-free rows with zero-row tensors matching the image-bearing shape and dtype so
+    multimodal inputs are never silently dropped or crashed on mixed batches.
+    """
+    has_pv = [isinstance(go.get("pixel_values"), list) for go in generator_outputs]
+    has_thw = [isinstance(go.get("image_grid_thw"), list) for go in generator_outputs]
+    if has_pv != has_thw:
+        raise ValueError(
+            "Each generator output must provide both pixel_values and image_grid_thw together, "
+            "or omit/null both"
+        )
+    if not any(has_pv):
+        return
+    for key in _VISION_FIELDS:
+        template = next(
+            (item for go in generator_outputs for item in (go.get(key) or ()) if item is not None),
+            None,
+        )
+        if template is None:
+            raise ValueError(f"generator outputs declare {key} without any non-null tensor element")
+        empty = _zero_row_like(template)
+        flat = []
+        for go in generator_outputs:
+            vals = go.get(key)
+            if vals is None:
+                flat.extend([empty] * len(go["response_ids"]))
+            else:
+                flat.extend(empty if item is None else item for item in vals)
+        result[key] = flat
+
+
 def concatenate_generator_outputs(
     generator_outputs: List[GeneratorOutput],
     step_wise: bool = False,
@@ -336,6 +381,8 @@ def concatenate_generator_outputs(
         "trajectory_generation_times": _concat_optional_field(generator_outputs, "trajectory_generation_times"),
         "trajectory_time_splits": _concat_optional_field(generator_outputs, "trajectory_time_splits"),
     }
+
+    _concat_vision_fields(generator_outputs, result)
 
     # propagate additional keys with list values as-is
     additional_keys = [key for key in first if key not in result and isinstance(first[key], list)]

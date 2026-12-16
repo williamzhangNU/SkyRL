@@ -831,3 +831,79 @@ def test_fully_async_trainer_partial_batch_break_skips_epoch_end_save(monkeypatc
     # No mid-run save on epoch 0 partial-batch break (step 1); only post-loop final safety net at step 2.
     assert ckpt_steps == [2]
     assert hf_steps == [2]
+
+
+def test_sync_trainer_dynamic_sampling_all_filtered_fails_and_partial_filtering_succeeds(monkeypatch):
+    """When dynamic_sampling filters out every batch across all epochs (zero optimizer updates),
+    RayPPOTrainer.train() must raise RuntimeError without calling save_checkpoints() or save_models();
+    when partial filtering skips early batches but completes at least one update, training succeeds."""
+
+    def _run(keep_sequence: list[bool], *, epochs: int = 2, dataset_size: int = 4):
+        cfg = _build_test_cfg()
+        cfg.trainer.epochs = epochs
+        cfg.trainer.train_batch_size = 2
+        cfg.trainer.eval_interval = 0
+        cfg.trainer.ckpt_interval = 1_000_000_007
+        cfg.trainer.hf_save_interval = 1_000_000_007
+        cfg.trainer.algorithm.dynamic_sampling.type = "filter"
+
+        tokenizer = MagicMock()
+        tokenizer.pad_token_id = 0
+        tokenizer.eos_token_id = 2
+
+        trainer = RayPPOTrainer(
+            cfg=cfg,
+            tracker=MagicMock(),
+            tokenizer=tokenizer,
+            train_dataset=DummyDataset(size=dataset_size),
+            eval_dataset=DummyDataset(size=2),
+            inference_engine_client=None,
+            generator=MagicMock(),
+        )
+        dispatch_mock = MagicMock()
+        dispatch_mock.save_weights_for_sampler = AsyncMock(return_value=None)
+        dispatch_mock.get_lcm_dp_size = MagicMock(return_value=1)
+        trainer.dispatch = dispatch_mock
+
+        ckpt_steps: list[int] = []
+        hf_steps: list[int] = []
+        keep_iter = iter(keep_sequence)
+
+        monkeypatch.setattr(trainer, "init_weight_sync_state", lambda: None)
+        monkeypatch.setattr(
+            trainer,
+            "generate",
+            AsyncMock(return_value={"rollout_metrics": None, "response_ids": [[1]], "rewards": [0.0]}),
+        )
+        monkeypatch.setattr(
+            trainer,
+            "handle_dynamic_sampling",
+            lambda gen_out, uids: (gen_out, uids, next(keep_iter)),
+        )
+        monkeypatch.setattr(trainer, "postprocess_generator_output", lambda gen_out, uids: (gen_out, uids))
+        monkeypatch.setattr(trainer, "convert_to_training_input", lambda *_args, **_kw: _stub_training_input())
+        monkeypatch.setattr(trainer, "fwd_logprobs_values_reward", lambda batch: batch)
+        monkeypatch.setattr(trainer, "compute_advantages_and_returns", lambda batch: batch)
+        monkeypatch.setattr(trainer, "train_critic_and_policy", lambda batch: {"policy_loss": 0.42})
+        monkeypatch.setattr(
+            "skyrl.train.trainer.prepare_generator_input",
+            lambda *_args, **_kw: ({"prompts": [[{"role": "user", "content": "q"}]]}, ["uid-0"]),
+        )
+        monkeypatch.setattr(
+            trainer, "save_checkpoints", lambda: (ckpt_steps.append(trainer.global_step), _FAKE_CKPT_PATH)[1]
+        )
+        monkeypatch.setattr(trainer, "save_models", lambda: hf_steps.append(trainer.global_step))
+        return trainer, ckpt_steps, hf_steps
+
+    # Case 1: every batch filtered out (1 batch/epoch x 2 epochs) -> fails loudly, zero saves.
+    t_zero, ckpt_zero, hf_zero = _run([True, True], epochs=2, dataset_size=2)
+    with pytest.raises(RuntimeError, match="zero optimizer updates"):
+        asyncio.run(t_zero.train())
+    assert ckpt_zero == []
+    assert hf_zero == []
+
+    # Case 2: partial filtering within epoch 0 (batch 0 filtered, batch 1 completes step 1) -> succeeds.
+    t_part, ckpt_part, hf_part = _run([True, False], epochs=1, dataset_size=4)
+    asyncio.run(t_part.train())
+    assert ckpt_part == [1]
+    assert hf_part == [1]

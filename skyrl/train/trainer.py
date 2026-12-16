@@ -355,6 +355,8 @@ class RayPPOTrainer:
 
         # main training loop
         pbar = tqdm(total=self.total_training_steps, initial=self.global_step, desc="Training Batches Processed")
+        initial_global_step = self.global_step
+        filtered_batches = 0
         self.global_step += 1  # start training at global_step 1
         stop_training = False
 
@@ -415,6 +417,7 @@ class RayPPOTrainer:
                         if self.cfg.trainer.algorithm.dynamic_sampling.type is not None:
                             generator_output, uids, keep_sampling = self.handle_dynamic_sampling(generator_output, uids)
                             if keep_sampling:  # continue sampling
+                                filtered_batches += 1
                                 # update progress bar for current batch (but not global step)
                                 pbar.update(1)
                                 continue
@@ -646,6 +649,15 @@ class RayPPOTrainer:
         # We use the global step value in callbacks when training finishes,
         # as well as for a final checkpoint save
         self.global_step -= 1
+
+        if filtered_batches > 0 and self.global_step <= initial_global_step:
+            if self._ray_gpu_monitor is not None:
+                self._ray_gpu_monitor.stop()
+            raise RuntimeError(
+                f"Dynamic sampling ({self.cfg.trainer.algorithm.dynamic_sampling.type}) filtered out "
+                f"all {filtered_batches} sampled batch(es); zero optimizer updates were completed, "
+                "refusing to save untrained weights."
+            )
 
         # Safety net: always save final checkpoint at end of training.
         # Skip if we already saved at the last step

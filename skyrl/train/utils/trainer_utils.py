@@ -24,7 +24,7 @@ from skyrl.backends.skyrl_train.workers.worker_utils import (
 )
 from skyrl.train.config import SkyRLTrainConfig
 from skyrl.train.dataset import PromptDataset
-from skyrl.train.generators.base import GeneratorOutput
+from skyrl.train.generators.base import GeneratorOutput, TrajectoryID
 from skyrl.train.generators.utils import (
     concatenate_generator_outputs,
     get_metrics_from_generator_output,
@@ -551,9 +551,15 @@ def handle_filter_sampling(
     else:
         rewards = np.array(rewards_list)
 
-    # Group by UID and calculate standard deviation
+    is_last_step = generator_output.get("is_last_step")
+    is_step_wise = is_last_step is not None
+
+    # Group by UID and calculate standard deviation. In step-wise mode, each trajectory's
+    # outcome reward lives on its final step (matching compute_advantages_and_returns).
     uid2metric_vals = defaultdict(list)
-    for uid, reward in zip(uids, rewards):
+    for idx, (uid, reward) in enumerate(zip(uids, rewards)):
+        if is_step_wise and not is_last_step[idx]:
+            continue
         uid2metric_vals[uid].append(reward)
 
     uid2metric_std = {}
@@ -570,9 +576,45 @@ def handle_filter_sampling(
         if traj_uid in kept_uids_set:
             kept_traj_idxs.append(idx)
 
+    if not kept_traj_idxs:
+        collected_state.setdefault("num_prompts_in_batch", 0)
+        logger.info("============= Dynamic sampling filter =============")
+        logger.info(
+            f"Dynamic sampling: 0 non-zero-variance prompts in batch "
+            f"({collected_state['num_prompts_in_batch']} < {target_batch_size} prompts)"
+        )
+        logger.info(f"Resample batch {collected_state.get('sample_batch_count', 0)}, continue sampling...")
+        logger.info("==================================================")
+        return generator_output, uids, True, collected_state
+
     # Apply filtering to generator output
     filtered_output = filter_generator_output(generator_output, kept_traj_idxs)
-    filtered_uids = [uids[idx] for idx in kept_traj_idxs]
+    existing_uids = set(collected_state.get("collected_uids", ()))
+    batch_tag = collected_state.get("sample_batch_count", 0)
+    uid_remap: Dict[str, str] = {}
+    if existing_uids:
+        used_uids = set(existing_uids) | kept_uids_set
+        for u in kept_uids:
+            if u in existing_uids:
+                cand = f"{u}__ds{batch_tag}"
+                suffix = 1
+                while cand in used_uids:
+                    cand = f"{u}__ds{batch_tag}_{suffix}"
+                    suffix += 1
+                uid_remap[u] = cand
+                used_uids.add(cand)
+    filtered_uids = [uid_remap.get(uids[idx], uids[idx]) for idx in kept_traj_idxs]
+    if uid_remap and filtered_output.get("trajectory_ids") is not None:
+        filtered_output = dict(filtered_output)
+        filtered_output["trajectory_ids"] = [
+            TrajectoryID(
+                instance_id=uid_remap.get(tid.instance_id, tid.instance_id),
+                repetition_id=tid.repetition_id,
+            )
+            if hasattr(tid, "instance_id") and hasattr(tid, "repetition_id")
+            else uid_remap.get(tid, tid)
+            for tid in filtered_output["trajectory_ids"]
+        ]
 
     if "collected_generator_output" not in collected_state:
         collected_state.update(
@@ -584,7 +626,8 @@ def handle_filter_sampling(
         )
     else:
         collected_state["collected_generator_output"] = concatenate_generator_outputs(
-            [collected_state["collected_generator_output"], filtered_output]
+            [collected_state["collected_generator_output"], filtered_output],
+            step_wise=is_step_wise,
         )
         collected_state["collected_uids"].extend(filtered_uids)
         collected_state["num_prompts_in_batch"] += len(kept_uids)
@@ -593,7 +636,7 @@ def handle_filter_sampling(
     if collected_state["num_prompts_in_batch"] < target_batch_size:
         logger.info("============= Dynamic sampling filter =============")
         logger.info(f"Dynamic sampling: {collected_state['num_prompts_in_batch']} < {target_batch_size} prompts")
-        logger.info(f"Resample batch {collected_state['sample_batch_count']}, continue sampling...")
+        logger.info(f"Resample batch {collected_state.get('sample_batch_count', 0)}, continue sampling...")
         logger.info("==================================================")
         return generator_output, uids, True, collected_state
     else:
@@ -602,15 +645,29 @@ def handle_filter_sampling(
             f"Dynamic sampling: collected {collected_state['num_prompts_in_batch']} >= {target_batch_size} prompts"
         )
         logger.info("==================================================")
-        # Truncate to exact batch size if needed
-        n_samples_per_prompt = sampling_config.get("n_samples_per_prompt", 1)
-        max_trajectories = target_batch_size * n_samples_per_prompt
         final_output = collected_state["collected_generator_output"]
         final_uids = collected_state["collected_uids"]
 
-        if len(final_uids) > max_trajectories:
-            final_output = filter_generator_output(final_output, list(range(max_trajectories)))
-            final_uids = final_uids[:max_trajectories]
+        if is_step_wise:
+            # Preserve all step-wise turns belonging to the first target_batch_size distinct prompt UIDs.
+            seen_uids: List[str] = []
+            seen_set = set()
+            for u in final_uids:
+                if u not in seen_set:
+                    seen_set.add(u)
+                    seen_uids.append(u)
+            if len(seen_uids) > target_batch_size:
+                keep_set = set(seen_uids[:target_batch_size])
+                keep_idxs = [i for i, u in enumerate(final_uids) if u in keep_set]
+                final_output = filter_generator_output(final_output, keep_idxs)
+                final_uids = [final_uids[i] for i in keep_idxs]
+        else:
+            # Truncate to exact batch size if needed
+            n_samples_per_prompt = sampling_config.get("n_samples_per_prompt", 1)
+            max_trajectories = target_batch_size * n_samples_per_prompt
+            if len(final_uids) > max_trajectories:
+                final_output = filter_generator_output(final_output, list(range(max_trajectories)))
+                final_uids = final_uids[:max_trajectories]
 
         return final_output, final_uids, False, None
 

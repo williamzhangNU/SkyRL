@@ -645,6 +645,183 @@ def test_handle_filter_sampling_single_sample_per_prompt():
     assert len(result_uids) == 2
 
 
+def _make_filter_stepwise_output(specs):
+    prompt_ids, response_ids, rewards, loss_masks, stop_reasons, is_last_step, tids, uids = (
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+    )
+    tok = 10
+    for inst_id, rep_id, step_rewards in specs:
+        tid = TrajectoryID(instance_id=inst_id, repetition_id=rep_id)
+        for s_idx, r in enumerate(step_rewards):
+            prompt_ids.append([1, 2])
+            response_ids.append([tok, tok + 1])
+            tok += 2
+            rewards.append(r)
+            loss_masks.append([1, 1])
+            stop_reasons.append("stop")
+            is_last_step.append(s_idx == len(step_rewards) - 1)
+            tids.append(tid)
+            uids.append(inst_id)
+    return (
+        {
+            "prompt_token_ids": prompt_ids,
+            "response_ids": response_ids,
+            "rewards": rewards,
+            "loss_masks": loss_masks,
+            "stop_reasons": stop_reasons,
+            "rollout_metrics": None,
+            "rollout_logprobs": None,
+            "is_last_step": is_last_step,
+            "trajectory_ids": tids,
+        },
+        uids,
+    )
+
+
+def test_handle_filter_sampling_empty_batch_and_stepwise_accumulation():
+    """Zero kept prompts must resample without crashing, preserving prior accumulated state."""
+    sampling_config = {"train_batch_size": 2, "n_samples_per_prompt": 2, "max_sample_batches": 10}
+
+    # First batch: all zero-variance -> keep sampling with empty state preserved.
+    out1, uids1 = _make_filter_stepwise_output(
+        [("p0", 0, [0.0, 0.0]), ("p0", 1, [0.0, 0.0]), ("p1", 0, [1.0, 1.0]), ("p1", 1, [1.0, 1.0])]
+    )
+    res_out, res_uids, keep, state = handle_filter_sampling(out1, uids1, sampling_config, {"sample_batch_count": 1})
+    assert keep is True
+    assert res_out is out1 and res_uids is uids1
+    assert state["num_prompts_in_batch"] == 0
+    assert "collected_generator_output" not in state
+
+    # Second batch: 1 good prompt (5 turns).
+    out2, uids2 = _make_filter_stepwise_output([("p2", 0, [1.0, 1.0, 1.0]), ("p2", 1, [0.0, 0.0])])
+    state["sample_batch_count"] = 2
+    _, _, keep, state = handle_filter_sampling(out2, uids2, sampling_config, state)
+    assert keep is True
+    assert state["num_prompts_in_batch"] == 1
+
+    # Third batch: 0 good prompts -> preserves accumulated p2.
+    out3, uids3 = _make_filter_stepwise_output([("p3", 0, [0.0]), ("p3", 1, [0.0])])
+    state["sample_batch_count"] = 3
+    _, _, keep, state = handle_filter_sampling(out3, uids3, sampling_config, state)
+    assert keep is True
+    assert state["num_prompts_in_batch"] == 1
+    assert len(state["collected_uids"]) == 5
+
+    # Fourth batch: 1 good prompt (4 turns) -> finishes with all 9 turns intact.
+    out4, uids4 = _make_filter_stepwise_output([("p4", 0, [0.0, 0.0]), ("p4", 1, [1.0, 1.0])])
+    state["sample_batch_count"] = 4
+    final_out, final_uids, keep, final_state = handle_filter_sampling(out4, uids4, sampling_config, state)
+    assert keep is False and final_state is None
+    assert len(final_uids) == 9
+    validate_generator_output(len(final_out["prompt_token_ids"]), final_out, step_wise=True)
+
+
+def test_handle_filter_sampling_stepwise_truncates_by_prompt_and_disambiguates_repeated_uids():
+    """Step-wise truncation keeps all turns of the first target_batch_size prompts and disambiguates
+    colliding UIDs/TrajectoryIDs when a small dataset wraps across resample batches."""
+    sampling_config = {"train_batch_size": 2, "n_samples_per_prompt": 2, "max_sample_batches": 10}
+
+    # 3 good multi-turn prompts in one batch -> truncate to first 2 prompts (all 9 turns kept).
+    out_excess, uids_excess = _make_filter_stepwise_output(
+        [
+            ("p0", 0, [1.0, 1.0, 1.0]),
+            ("p0", 1, [0.0, 0.0]),
+            ("p1", 0, [0.0, 0.0]),
+            ("p1", 1, [1.0, 1.0]),
+            ("p2", 0, [1.0]),
+            ("p2", 1, [0.0, 0.0]),
+        ]
+    )
+    trunc_out, trunc_uids, keep, state = handle_filter_sampling(
+        out_excess, uids_excess, sampling_config, {"sample_batch_count": 1}
+    )
+    assert keep is False and state is None
+    assert len(trunc_uids) == 9
+    assert set(trunc_uids) == {"p0", "p1"}
+    validate_generator_output(len(trunc_out["prompt_token_ids"]), trunc_out, step_wise=True)
+
+    # Repeated prompt UID across two resample batches stays contiguous and valid.
+    out_a, uids_a = _make_filter_stepwise_output([("p0", 0, [1.0, 1.0]), ("p0", 1, [0.0, 0.0])])
+    _, _, keep_a, st = handle_filter_sampling(out_a, uids_a, sampling_config, {"sample_batch_count": 1})
+    assert keep_a is True
+    out_b, uids_b = _make_filter_stepwise_output([("p0", 0, [0.0, 0.0, 0.0]), ("p0", 1, [1.0, 1.0])])
+    st["sample_batch_count"] = 2
+    final_out, final_uids, keep_b, st2 = handle_filter_sampling(out_b, uids_b, sampling_config, st)
+    assert keep_b is False and st2 is None
+    assert len(final_uids) == 9
+    assert [t.instance_id for t in final_out["trajectory_ids"]] == final_uids
+    assert final_uids[:4] == ["p0"] * 4 and final_uids[4] != "p0"
+    validate_generator_output(len(final_out["prompt_token_ids"]), final_out, step_wise=True)
+
+
+def test_handle_filter_sampling_stepwise_uses_last_step_rewards_for_variance():
+    """Zero intermediate rewards must not make an all-equal outcome-reward group look non-zero-variance."""
+    sampling_config = {"train_batch_size": 1, "n_samples_per_prompt": 2, "max_sample_batches": 10}
+    out, uids = _make_filter_stepwise_output([("p0", 0, [0.0, 1.0]), ("p0", 1, [0.0, 1.0])])
+    _, _, keep, state = handle_filter_sampling(out, uids, sampling_config, {"sample_batch_count": 1})
+    assert keep is True
+    assert state["num_prompts_in_batch"] == 0
+
+
+def test_handle_filter_sampling_mixed_image_and_non_image_batches():
+    """Concatenating an image-free kept batch with an image-bearing kept batch (in either order)
+    must preserve pixel_values and image_grid_thw with zero-row tensors for image-free rows."""
+    import torch
+
+    from skyrl.train.generators.utils import concatenate_generator_outputs
+
+    sampling_config = {"train_batch_size": 2, "n_samples_per_prompt": 2, "max_sample_batches": 10}
+    pv = [torch.randn(4, 16, dtype=torch.float32), torch.randn(2, 16, dtype=torch.float32), torch.randn(6, 16)]
+    thw = [torch.tensor([[1, 2, 2]]), torch.tensor([[1, 1, 2]]), torch.tensor([[1, 2, 3]])]
+
+    # Batch 0 omits vision keys; batch 1 has vision tensors.
+    out0, uids0 = _make_filter_stepwise_output([("p0", 0, [1.0, 1.0]), ("p0", 1, [0.0])])
+    out1, uids1 = _make_filter_stepwise_output([("p1", 0, [0.0, 0.0]), ("p1", 1, [1.0])])
+    out1["pixel_values"] = pv
+    out1["image_grid_thw"] = thw
+
+    _, _, keep0, st = handle_filter_sampling(out0, uids0, sampling_config, {"sample_batch_count": 1})
+    assert keep0 is True
+    st["sample_batch_count"] = 2
+    final_a, uids_a, keep1, st2 = handle_filter_sampling(out1, uids1, sampling_config, st)
+    assert keep1 is False and st2 is None and len(uids_a) == 6
+    assert [t.shape for t in final_a["pixel_values"][:3]] == [(0, 16)] * 3
+    assert [t.shape for t in final_a["image_grid_thw"][:3]] == [(0, 3)] * 3
+    for i in range(3):
+        assert torch.equal(final_a["pixel_values"][3 + i], pv[i])
+        assert torch.equal(final_a["image_grid_thw"][3 + i], thw[i])
+    validate_generator_output(len(final_a["prompt_token_ids"]), final_a, step_wise=True)
+
+    # Reverse order: batch 0 has images, batch 1 sets vision keys to None.
+    out_b0, uids_b0 = _make_filter_stepwise_output([("p0", 0, [1.0, 1.0]), ("p0", 1, [0.0])])
+    out_b0["pixel_values"] = pv
+    out_b0["image_grid_thw"] = thw
+    out_b1, uids_b1 = _make_filter_stepwise_output([("p1", 0, [0.0, 0.0]), ("p1", 1, [1.0])])
+    out_b1["pixel_values"] = None
+    out_b1["image_grid_thw"] = None
+    _, _, keep_b0, st_b = handle_filter_sampling(out_b0, uids_b0, sampling_config, {"sample_batch_count": 1})
+    assert keep_b0 is True
+    st_b["sample_batch_count"] = 2
+    final_b, uids_b, keep_b1, st_b2 = handle_filter_sampling(out_b1, uids_b1, sampling_config, st_b)
+    assert keep_b1 is False and st_b2 is None and len(uids_b) == 6
+    assert [t.shape for t in final_b["pixel_values"][3:]] == [(0, 16)] * 3
+    assert [t.shape for t in final_b["image_grid_thw"][3:]] == [(0, 3)] * 3
+    validate_generator_output(len(final_b["prompt_token_ids"]), final_b, step_wise=True)
+
+    # Mismatched single vision key raises ValueError.
+    bad, _ = _make_filter_stepwise_output([("p2", 0, [1.0, 1.0]), ("p2", 1, [0.0])])
+    bad["pixel_values"] = pv
+    with pytest.raises(ValueError, match="pixel_values and image_grid_thw"):
+        concatenate_generator_outputs([out0, bad], step_wise=True)
+
+
 def test_filter_generator_output():
     """Test the filter_generator_output utility function."""
     routes = [np.asarray([[[i, i + 1]]], dtype=np.uint8) for i in range(3)]
