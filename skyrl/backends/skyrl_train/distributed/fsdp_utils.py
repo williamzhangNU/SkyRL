@@ -122,17 +122,44 @@ def should_use_meta_init(use_meta_tensor=True, mesh: DeviceMesh = None) -> bool:
     return mesh.get_coordinate()[-1] != 0
 
 
+def _current_buffer_device() -> torch.device:
+    if torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    if hasattr(torch, "accelerator") and torch.accelerator.is_available():
+        acc = torch.accelerator.current_accelerator()
+        if acc is not None:
+            return torch.device(acc.type, torch.accelerator.current_device_index())
+    return torch.device("cpu")
+
+
 @torch.no_grad()
-def offload_fsdp2_model_to_cpu(model, empty_cache: bool = True):
+def offload_fsdp2_model_to_cpu(model, empty_cache: bool = True, keep_buffers_on_device: bool = False):
     # Materialize any leftover meta buffers (e.g. non-persistent inv_freq from
     # RotaryEmbedding created via from_config on meta device).  We must NOT call
     # model.to_empty() because that would wipe already-loaded FSDP parameters.
+    meta_buf_device = _current_buffer_device() if keep_buffers_on_device else torch.device("cpu")
     for module in model.modules():
         for key in list(module._buffers.keys()):
             buf = module._buffers[key]
             if buf is not None and buf.device.type == "meta":
-                module._buffers[key] = torch.empty(buf.shape, dtype=buf.dtype, device="cpu")
-    model.to("cpu", non_blocking=True)
+                module._buffers[key] = torch.empty(buf.shape, dtype=buf.dtype, device=meta_buf_device)
+    if keep_buffers_on_device:
+        # PyTorch FSDP2 CPUOffloadPolicy only offloads/prefetches FSDPParam
+        # parameters and never manages module buffers.  Temporarily detach
+        # _buffers around model.to("cpu") so parameters still go through
+        # FSDPModule._apply / nn.Module._apply (reshard, swap_tensors,
+        # reset_sharded_param) while persistent and non-persistent buffers stay
+        # untouched on their compute device.
+        saved_buffers = [(module, module._buffers) for module in model.modules()]
+        try:
+            for module, _ in saved_buffers:
+                module._buffers = {}
+            model.to("cpu", non_blocking=True)
+        finally:
+            for module, buffers in saved_buffers:
+                module._buffers = buffers
+    else:
+        model.to("cpu", non_blocking=True)
     if empty_cache:
         torch.cuda.empty_cache()
 
@@ -224,11 +251,14 @@ def fsdp2_load_full_state_dict(model: torch.nn.Module, full_sd: dict, cpu_offloa
     _sync_non_persistent_buffers(model, {})
 
     if cpu_offload:
-        # Caller asked for CPU-resident params; the offload path is still
-        # broken for FSDP2 but we leave the request explicit so a future fix
-        # has an obvious hook.
-        offload_fsdp2_model_to_cpu(model)
-    _materialize_ignored_fp32_params(model, target_device=_ignored_param_device(model))
+        # Under FSDP2 CPUOffloadPolicy, PyTorch only offloads/prefetches
+        # sharded parameters and FSDPStrategy.backload_to_gpu() is a no-op;
+        # keep module buffers (including non-persistent rotary inv_freq) on the
+        # compute device while offloading parameters to CPU.
+        offload_fsdp2_model_to_cpu(model, keep_buffers_on_device=True)
+    _materialize_ignored_fp32_params(
+        model, target_device=_current_buffer_device() if cpu_offload else _ignored_param_device(model)
+    )
     return model
 
 
