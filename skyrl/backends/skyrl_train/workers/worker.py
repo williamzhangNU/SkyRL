@@ -1054,6 +1054,17 @@ class PPORayActorGroup:
         return object_refs
 
 
+def _hsdp_all_reduce_model(strategy, model):
+    """Return the underlying FSDP2 module for 2D HSDP all-reduce gating, or None for 1D ZeRO-3/other strategies."""
+    mesh = getattr(strategy, "device_mesh", None)
+    if mesh is None or getattr(mesh, "ndim", 0) != 2:
+        return None
+    if hasattr(model, "set_requires_all_reduce"):
+        return model
+    inner = getattr(model, "model", None)
+    return inner if hasattr(inner, "set_requires_all_reduce") else None
+
+
 class PolicyWorkerBase(Worker):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -1099,22 +1110,30 @@ class PolicyWorkerBase(Worker):
         all_metrics = defaultdict(list)
         loss_fn_output_batches = []  # per-microbatch; restored to input order below
 
-        for microbatch in microbatch_iterator:
-            experience = BaseBatchIterator.batch_to_experience(self._trimmed(microbatch))
-            microbatch_weight = len(microbatch) / len(data)
-            metrics = self._forward_backward_micro(
-                experience,
-                microbatch_weight,
-                loss_fn=loss_fn,
-                loss_fn_config=loss_fn_config,
-                return_per_token_outputs=return_per_token_outputs,
-            )
+        num_microbatches = len(microbatch_iterator)
+        hsdp_model = _hsdp_all_reduce_model(self.strategy, self.model) if num_microbatches > 1 else None
+        try:
+            for mb_idx, microbatch in enumerate(microbatch_iterator):
+                if hsdp_model is not None:
+                    hsdp_model.set_requires_all_reduce(mb_idx == num_microbatches - 1)
+                experience = BaseBatchIterator.batch_to_experience(self._trimmed(microbatch))
+                microbatch_weight = len(microbatch) / len(data)
+                metrics = self._forward_backward_micro(
+                    experience,
+                    microbatch_weight,
+                    loss_fn=loss_fn,
+                    loss_fn_config=loss_fn_config,
+                    return_per_token_outputs=return_per_token_outputs,
+                )
 
-            # Extract loss_fn_outputs before reduce_metrics (it's not a scalar metric)
-            loss_fn_output_batches.append(metrics.pop("loss_fn_outputs", []))
+                # Extract loss_fn_outputs before reduce_metrics (it's not a scalar metric)
+                loss_fn_output_batches.append(metrics.pop("loss_fn_outputs", []))
 
-            for k, v in metrics.items():
-                all_metrics[k].append(v)
+                for k, v in metrics.items():
+                    all_metrics[k].append(v)
+        finally:
+            if hsdp_model is not None:
+                hsdp_model.set_requires_all_reduce(True)
 
         # Token-based batching packs samples into microbatches out of input order and
         # appends padding microbatches, so per-sample outputs must be mapped back to
@@ -1708,20 +1727,28 @@ class CriticWorkerBase(Worker):
         )
         all_metrics = defaultdict(list)
 
-        for microbatch in microbatch_iterator:
-            experience = BaseBatchIterator.batch_to_experience(microbatch)
+        num_microbatches = len(microbatch_iterator)
+        hsdp_model = _hsdp_all_reduce_model(self.strategy, self.model) if num_microbatches > 1 else None
+        try:
+            for mb_idx, microbatch in enumerate(microbatch_iterator):
+                if hsdp_model is not None:
+                    hsdp_model.set_requires_all_reduce(mb_idx == num_microbatches - 1)
+                experience = BaseBatchIterator.batch_to_experience(microbatch)
 
-            if use_token_batching:
-                # With token-based batching, microbatches may have different sizes.
-                # Scale loss by microbatch_weight so gradients are correctly weighted.
-                microbatch_weight = len(microbatch) / len(data)
-                metrics = self._forward_backward_micro(experience, microbatch_weight=microbatch_weight)
-            else:
-                metrics = self._forward_backward_micro(experience)
-                self._micro_batches_accumulated += 1
+                if use_token_batching:
+                    # With token-based batching, microbatches may have different sizes.
+                    # Scale loss by microbatch_weight so gradients are correctly weighted.
+                    microbatch_weight = len(microbatch) / len(data)
+                    metrics = self._forward_backward_micro(experience, microbatch_weight=microbatch_weight)
+                else:
+                    metrics = self._forward_backward_micro(experience)
+                    self._micro_batches_accumulated += 1
 
-            for k, v in metrics.items():
-                all_metrics[k].append(v)
+                for k, v in metrics.items():
+                    all_metrics[k].append(v)
+        finally:
+            if hsdp_model is not None:
+                hsdp_model.set_requires_all_reduce(True)
 
         # reduce metrics across micro batches
         result = reduce_metrics(all_metrics)
