@@ -893,3 +893,16 @@ def test_renderer_name_forwarded_by_service_and_cli(monkeypatch: pytest.MonkeyPa
     assert args.renderer == "gemma4"
     cli_mod.build_server(args)
     assert seen[-1]["renderer_name"] == "gemma4"
+
+
+def test_normalize_tools_preserves_openai_envelope_and_wraps_flat_dicts() -> None:
+    from skycap.tokens.renderer import normalize_tools
+
+    fn = {"name": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}
+    wrapped = {"type": "function", "function": fn}
+    assert normalize_tools(None) is None
+    assert normalize_tools([]) is None
+    assert normalize_tools([wrapped]) == [wrapped]
+    assert normalize_tools([fn]) == [wrapped]
+    assert normalize_tools([{"type": None, "function": fn}]) == [wrapped]
+    assert normalize_tools([{"type": "", "function": fn}]) == [wrapped]

@@ -106,14 +106,23 @@ class TokenRenderer(Protocol):
 
 
 def normalize_tools(tools: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]] | None:
-    """OpenAI's ``{"type": "function", "function": {...}}`` wrapper, flattened."""
+    """Preserve OpenAI's ``{"type": "function", "function": {...}}`` envelope and wrap flat tool dicts."""
     if not tools:
         return None
-    flat = []
+    out: list[dict[str, Any]] = []
     for tool in tools:
-        function = tool.get("function") if tool.get("type") == "function" else None
-        flat.append(dict(function) if isinstance(function, Mapping) else dict(tool))
-    return flat
+        if isinstance(tool, Mapping):
+            if isinstance(tool.get("function"), Mapping):
+                out.append(
+                    {"type": "function", **{k: v for k, v in tool.items() if k != "type"}}
+                    if not tool.get("type")
+                    else dict(tool)
+                )
+            else:
+                out.append({"type": "function", "function": dict(tool)})
+        else:
+            out.append(tool)
+    return out
 
 
 def join_pieces(pieces: Sequence[str]) -> tuple[str, list[int]]:
