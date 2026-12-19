@@ -57,6 +57,7 @@ class FSDPPolicyWorkerBase(PolicyWorkerBase):
             seed=self.cfg.seed,
             micro_train_batch_size_per_gpu=self.cfg.micro_train_batch_size_per_gpu,
             num_training_steps=num_training_steps,
+            bf16=self.cfg.bf16,
         )
         strategy.setup_distributed()
         self.strategy = strategy
@@ -280,6 +281,7 @@ class FSDPCriticWorkerBase(CriticWorkerBase):
             seed=self.cfg.seed,
             micro_train_batch_size_per_gpu=self.cfg.micro_train_batch_size_per_gpu,
             num_training_steps=num_training_steps,
+            bf16=self.cfg.bf16,
         )
         strategy.setup_distributed()
         self.strategy = strategy
@@ -347,6 +349,7 @@ class FSDPRefWorkerBase(RefWorkerBase):
             fsdp_strategy=self.cfg.strategy,
             seed=self.cfg.seed,
             micro_train_batch_size_per_gpu=self.cfg.micro_train_batch_size_per_gpu,
+            bf16=self.cfg.bf16,
         )
         strategy.setup_distributed()
         self.strategy = strategy

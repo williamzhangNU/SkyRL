@@ -72,6 +72,7 @@ class FSDPStrategy(DistributedStrategy):
         seed: int = 42,
         micro_train_batch_size_per_gpu=1,
         num_training_steps: Optional[int] = None,
+        bf16: bool = False,
     ) -> None:
         super().__init__()
         assert fsdp_strategy == "fsdp", f"Unsupported FSDP strategy: {fsdp_strategy}"
@@ -79,6 +80,7 @@ class FSDPStrategy(DistributedStrategy):
         self.optimizer_config = optimizer_config
         self.model_config = model_config
         self.fsdp_strategy = fsdp_strategy
+        self.bf16 = bool(bf16)
         self.max_norm = optimizer_config.max_grad_norm if optimizer_config is not None else 1.0
         self.micro_train_batch_size_per_gpu = micro_train_batch_size_per_gpu
         self.seed = seed
@@ -557,6 +559,80 @@ class FSDPStrategy(DistributedStrategy):
 
         return ckpt_dir, states
 
+    @staticmethod
+    def _matches_fp32_export_key(key: str, patterns: tuple[str, ...]) -> bool:
+        for p in patterns:
+            if key == p or key.startswith(p + ".") or key.endswith("." + p) or f".{p}." in key:
+                return True
+        return False
+
+    def _downcast_state_dict_to_bf16_inplace(self, state_dict: dict[str, torch.Tensor]) -> None:
+        """Downcast FP32 tensors to bfloat16 in place, skipping fp32_modules and 1D norm params.
+
+        Memoizes downcast tensors by underlying storage slice so tied weights (e.g.
+        ``embed_tokens.weight`` and ``lm_head.weight``) keep shared storage and are not
+        duplicated on disk.
+        """
+        fp32_patterns = tuple(
+            str(p).strip(".") for p in (getattr(self.fsdp_config, "fp32_modules", None) or ()) if str(p).strip(".")
+        )
+        memo: dict[tuple[int, int, tuple[int, ...], tuple[int, ...]], torch.Tensor] = {}
+        for key in list(state_dict.keys()):
+            tensor = state_dict[key]
+            if not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.float32:
+                continue
+            if tensor.ndim == 1 and "norm" in key.lower():
+                continue
+            if fp32_patterns and self._matches_fp32_export_key(key, fp32_patterns):
+                continue
+            storage_key = (
+                tensor.untyped_storage().data_ptr(),
+                tensor.storage_offset(),
+                tuple(tensor.shape),
+                tuple(tensor.stride()),
+            )
+            casted = memo.get(storage_key)
+            if casted is None:
+                casted = tensor.to(torch.bfloat16)
+                memo[storage_key] = casted
+            state_dict[key] = casted
+
+    @staticmethod
+    def _set_export_config_bf16(config):
+        """Return a copy of ``config`` with exported weight dtype set to ``bfloat16``.
+
+        ``PreTrainedModel.save_pretrained`` inspects the live FP32 FSDP master parameters and
+        overwrites ``config.dtype`` with ``float32``. Rewriting the copied export config after
+        ``save_pretrained`` ensures downstream loaders such as ``vllm serve --dtype auto`` load
+        downcast BF16 checkpoints in bfloat16 instead of upcasting them back to float32.
+        """
+        cfg = copy.deepcopy(config)
+        if hasattr(cfg, "dtype"):
+            cfg.dtype = torch.bfloat16
+        if "torch_dtype" in getattr(cfg, "__dict__", {}) or (
+            not hasattr(cfg, "dtype") and hasattr(cfg, "torch_dtype")
+        ):
+            cfg.torch_dtype = torch.bfloat16
+
+        text_cfg = getattr(cfg, "text_config", None)
+        if isinstance(text_cfg, dict):
+            if text_cfg.get("dtype") in (torch.float32, "float32"):
+                text_cfg["dtype"] = "bfloat16"
+            if text_cfg.get("torch_dtype") in (torch.float32, "float32"):
+                text_cfg["torch_dtype"] = "bfloat16"
+        elif text_cfg is not None:
+            if getattr(text_cfg, "dtype", None) in (torch.float32, "float32"):
+                text_cfg.dtype = torch.bfloat16
+            text_dict = getattr(text_cfg, "__dict__", {})
+            if text_dict.get("torch_dtype") in (torch.float32, "float32"):
+                text_dict["torch_dtype"] = torch.bfloat16
+            elif not hasattr(text_cfg, "dtype") and getattr(text_cfg, "torch_dtype", None) in (
+                torch.float32,
+                "float32",
+            ):
+                text_cfg.torch_dtype = torch.bfloat16
+        return cfg
+
     # TODO (erictang000): Test in multi-node setting
     def save_hf_model(self, model: Union[HFModelWrapper, nn.Module], output_dir: str, tokenizer=None, **kwargs) -> None:
         """Save model in HuggingFace safetensors format using FSDP's full state dict gathering"""
@@ -577,31 +653,41 @@ class FSDPStrategy(DistributedStrategy):
         # Step 3: Collect full state dict on rank 0 only
         output_state_dict = fsdp2_get_full_state_dict(fsdp_model, cpu_offload=True, rank0_only=True)
 
-        # Step 4: Save on rank 0 only
-        if self.is_rank_0():
-            with self._atomic_local_export_dir(output_dir) as work_dir:
-                # Save the model in HuggingFace format using safetensors
-                model_to_save.save_pretrained(work_dir, state_dict=output_state_dict, safe_serialization=True, **kwargs)
+        # Step 4: Save on rank 0 only, releasing the gathered CPU state_dict immediately afterwards
+        # to avoid Rank-0 Host OOM on large models.
+        try:
+            if self.is_rank_0():
+                if self.bf16 and not self.is_lora:
+                    self._downcast_state_dict_to_bf16_inplace(output_state_dict)
+                with self._atomic_local_export_dir(output_dir) as work_dir:
+                    # Save the model in HuggingFace format using safetensors
+                    model_to_save.save_pretrained(work_dir, state_dict=output_state_dict, safe_serialization=True, **kwargs)
 
-                # Fix and save the config
-                config_to_save = self._fix_fsdp_config(model_to_save.config)
-                config_to_save.save_pretrained(work_dir)
+                    # Fix and save the config
+                    config_to_save = self._fix_fsdp_config(model_to_save.config)
+                    if self.bf16 and not self.is_lora:
+                        config_to_save = self._set_export_config_bf16(config_to_save)
+                    config_to_save.save_pretrained(work_dir)
 
-                # Save tokenizer if provided
-                if tokenizer is not None:
-                    tokenizer.save_pretrained(work_dir)
+                    # Save tokenizer if provided
+                    if tokenizer is not None:
+                        tokenizer.save_pretrained(work_dir)
 
-                # This export path bypasses save_hf_configs, so replicate its VLM handling:
-                # AutoProcessor/vLLM can't reload a VLM without preprocessor_config.json.
-                # Guarded so a resolution failure can't abort the save; no-op for text-only.
-                try:
-                    if check_is_vlm(model_to_save.config):
-                        processor = get_processor(model_to_save.config.name_or_path)
-                        processor.save_pretrained(work_dir)
-                except Exception as e:
-                    logger.warning(f"Could not save processor for '{model_to_save.config.name_or_path}'. Error: {e}")
+                    # This export path bypasses save_hf_configs, so replicate its VLM handling:
+                    # AutoProcessor/vLLM can't reload a VLM without preprocessor_config.json.
+                    # Guarded so a resolution failure can't abort the save; no-op for text-only.
+                    try:
+                        if check_is_vlm(model_to_save.config):
+                            processor = get_processor(model_to_save.config.name_or_path)
+                            processor.save_pretrained(work_dir)
+                    except Exception as e:
+                        logger.warning(f"Could not save processor for '{model_to_save.config.name_or_path}'. Error: {e}")
 
-            self.print(f"[rank-0]: Successfully saved model to {output_dir}")
+                self.print(f"[rank-0]: Successfully saved model to {output_dir}")
+        finally:
+            output_state_dict.clear()
+            del output_state_dict
+            gc.collect()
 
         dist.barrier()
 
