@@ -10,9 +10,6 @@ from skyrl.backends.skyrl_train.distributed.megatron.lora_export import (
 from skyrl.backends.skyrl_train.distributed.megatron.quantization_utils import (
     wire_to_engine_quantization,
 )
-from skyrl.backends.skyrl_train.inference_servers.new_inference_worker_wrap import (
-    VLLM_NEW_INFERENCE_WORKER_EXTENSION_CLS,
-)
 from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import (
     SKYRL_LORA_ADAPTER_NAME,
 )
@@ -22,8 +19,8 @@ from skyrl.backends.skyrl_train.patches.vllm.patch_moe_expert_lora_rank import (
 
 # The receive-side engines must be registered in vLLM's factory before the
 # WeightTransferConfig below is built: `backend` is validated against the
-# registry. Needed on the driver (here) and in every worker process (the
-# worker-extension module imported above).
+# registry. Needed on the driver (here) and in every worker process (loaded by
+# vLLM via worker_extension_cls).
 from skyrl.backends.skyrl_train.weight_sync import (
     get_transfer_strategy,
     get_vllm_receive_backend,
@@ -47,6 +44,14 @@ logger = logging.getLogger(__name__)
 
 # vLLM logprobs mode for every SkyRL-launched engine: logprobs of the sampling distribution.
 VLLM_LOGPROBS_MODE = "processed_logprobs"
+
+# Dotted path instead of importing new_inference_worker_wrap here: that module
+# installs vLLM worker patches at import time (which pulls in vllm / triton /
+# CUDA device probing) and crashes GPU-less callers such as SkyRLTrainConfig().
+# Must match new_inference_worker_wrap.VLLM_NEW_INFERENCE_WORKER_EXTENSION_CLS.
+VLLM_NEW_INFERENCE_WORKER_EXTENSION_CLS = (
+    "skyrl.backends.skyrl_train.inference_servers.new_inference_worker_wrap.NewInferenceWorkerWrap"
+)
 
 
 def _serialized_fp8_engine_exclude_list(

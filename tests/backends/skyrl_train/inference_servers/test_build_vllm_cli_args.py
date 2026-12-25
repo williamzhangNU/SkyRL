@@ -626,3 +626,78 @@ class TestMMDeviceDoNormalizeDefault:
         assert build_vllm_cli_args(cfg_override).mm_device_do_normalize is True
         assert _build_standalone_cli_args(["--mm-device-do-normalize"]).mm_device_do_normalize is True
         assert _build_standalone_cli_args(["--no-mm-device-do-normalize"]).mm_device_do_normalize is False
+
+
+def test_config_init_does_not_import_worker_wrap_or_vllm():
+    """SkyRLTrainConfig() / build_skyrl_config_for_sft() must not import vllm or touch CUDA."""
+    import os
+    import subprocess
+    import sys
+
+    probe = """
+import importlib.abc
+import sys
+import torch
+
+vllm_attempts = []
+class VllmSpy(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "vllm" or fullname.startswith("vllm."):
+            vllm_attempts.append(fullname)
+        return None
+
+sys.meta_path.insert(0, VllmSpy())
+
+dc_calls = 0
+def spy_dc():
+    global dc_calls
+    dc_calls += 1
+    return 0
+
+torch.cuda.device_count = spy_dc
+
+from skyrl.train.config import SkyRLTrainConfig
+from skyrl.train.config.sft_config import SFTConfig, build_skyrl_config_for_sft
+import skyrl.backends.skyrl_train.inference_servers.utils as inference_utils
+
+SkyRLTrainConfig()
+sft_cfg = SFTConfig()
+sft_cfg.model.path = "dummy/model"
+build_skyrl_config_for_sft(sft_cfg)
+
+assert isinstance(inference_utils.VLLM_NEW_INFERENCE_WORKER_EXTENSION_CLS, str)
+assert "skyrl.backends.skyrl_train.inference_servers.new_inference_worker_wrap" not in sys.modules, (
+    "importing inference_servers.utils eagerly loaded new_inference_worker_wrap"
+)
+assert not vllm_attempts, f"unexpected vllm import attempts: {vllm_attempts}"
+assert dc_calls == 0, f"unexpected torch.cuda.device_count() calls: {dc_calls}"
+"""
+    env = os.environ.copy()
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
+def test_worker_extension_cls_matches_worker_wrap():
+    """Keep the dotted path in utils.py aligned with new_inference_worker_wrap.NewInferenceWorkerWrap."""
+    import ast
+    from pathlib import Path
+
+    import skyrl.backends.skyrl_train.inference_servers.utils as inference_utils
+
+    module_name, _, class_name = inference_utils.VLLM_NEW_INFERENCE_WORKER_EXTENSION_CLS.rpartition(".")
+    wrap_path = Path(inference_utils.__file__).with_name("new_inference_worker_wrap.py")
+    tree = ast.parse(wrap_path.read_text(encoding="utf-8"), filename=str(wrap_path))
+    top_level_classes = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+    assert module_name == "skyrl.backends.skyrl_train.inference_servers.new_inference_worker_wrap"
+    assert class_name in top_level_classes
+    assert any(
+        isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "VLLM_NEW_INFERENCE_WORKER_EXTENSION_CLS" for t in node.targets)
+        for node in tree.body
+    )
