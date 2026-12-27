@@ -251,7 +251,7 @@ async def test_vllm_client_retries_on_the_same_endpoint():
             self.urls = []
             self.responses = [FakeResponse(503), FakeResponse(200, _vllm_response(1, [30], [-0.5]))]
 
-        def post(self, url, json):
+        def post(self, url, json, **kwargs):
             self.urls.append(url)
             return self.responses.pop(0)
 

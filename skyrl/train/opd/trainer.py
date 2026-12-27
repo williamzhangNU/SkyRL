@@ -66,14 +66,31 @@ class OPDTrainer(RayPPOTrainer):
         async def generate_and_score(group: GeneratorInput) -> GeneratorOutput:
             output: GeneratorOutput = await self.generator.generate(group, **self._generate_kwargs)
             rollout_done = time.monotonic()
-            output[TEACHER_LOGPROBS_KEY] = list(
-                await asyncio.gather(
-                    *(
-                        self.teacher_client.compute_logprobs(prompt_ids, response_ids)
-                        for prompt_ids, response_ids in zip(output["prompt_token_ids"], output["response_ids"])
-                    )
-                )
-            )
+            pixels = output.get("pixel_values")
+            grids = output.get("image_grid_thw")
+            if (pixels is None) != (grids is None):
+                raise ValueError("pixel_values and image_grid_thw must be supplied together")
+            if (
+                pixels is not None
+                and grids is not None
+                and not (len(pixels) == len(grids) == len(output["response_ids"]))
+            ):
+                raise ValueError("vision fields must have one entry per response")
+
+            async def score(i, prompt_ids, response_ids):
+                if pixels is not None and grids is not None:
+                    if (pixels[i] is None) != (grids[i] is None):
+                        raise ValueError("each image row requires both pixels and grids")
+                    if grids[i] is not None and len(grids[i]) > 0:
+                        return await self.teacher_client.compute_logprobs(
+                            prompt_ids, response_ids, mm_inputs={"pixel_values": pixels[i], "image_grid_thw": grids[i]}
+                        )
+                    if pixels[i] is not None and len(pixels[i]):
+                        raise ValueError("pixel_values provided without image grids")
+                return await self.teacher_client.compute_logprobs(prompt_ids, response_ids)
+
+            rows = zip(output["prompt_token_ids"], output["response_ids"], strict=True)
+            output[TEACHER_LOGPROBS_KEY] = list(await asyncio.gather(*(score(i, *row) for i, row in enumerate(rows))))
             rollout_done_times.append(rollout_done)
             teacher_times.append(time.monotonic() - rollout_done)
             return output

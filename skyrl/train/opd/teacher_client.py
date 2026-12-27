@@ -16,7 +16,7 @@ Backends:
   ``include_prompt_logprobs``.
 - ``VLLMTeacherClient``: supports having a teacher on an external vLLM server. Similar to the
   ``SkyRLTeacherClient``, scoring goes through the OpenAI-compatible ``/v1/completions`` with
-  vLLM's ``prompt_logprobs`` parameter.
+  vLLM's ``prompt_logprobs`` parameter for text. Images use ``/inference/v1/generate``.
 """
 
 from __future__ import annotations
@@ -25,10 +25,12 @@ import abc
 import asyncio
 import math
 import random
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 import aiohttp
 from loguru import logger
+
+from skyrl.train.opd.mm import ImageCut, cut_row_images
 
 if TYPE_CHECKING:
     from skyrl.backends.skyrl_train.inference_servers.remote_inference_client import (
@@ -58,7 +60,9 @@ class TeacherLogprobClient(abc.ABC):
             self._sem_loop = loop
         return self._sem
 
-    async def compute_logprobs(self, prompt_ids: List[int], response_ids: List[int]) -> List[float]:
+    async def compute_logprobs(
+        self, prompt_ids: List[int], response_ids: List[int], *, mm_inputs: dict[str, Any] | None = None
+    ) -> List[float]:
         """``log p_teacher(response_ids[t] | prompt_ids + response_ids[:t])`` for every ``t``.
 
         Returns one float per response token, in order. Empty responses return ``[]`` without a
@@ -68,8 +72,16 @@ class TeacherLogprobClient(abc.ABC):
         """
         if not response_ids:
             return []
+        if mm_inputs:
+            if set(mm_inputs) != {"pixel_values", "image_grid_thw"}:
+                raise ValueError("mm_inputs requires only pixel_values and image_grid_thw")
+            if not len(mm_inputs["image_grid_thw"]):
+                if len(mm_inputs["pixel_values"]):
+                    raise ValueError("pixel_values provided without image grids")
+                mm_inputs = None
         async with self._semaphore():
-            logprobs = await self._compute_logprobs(list(prompt_ids), list(response_ids))
+            kwargs = {"mm_inputs": mm_inputs} if mm_inputs else {}
+            logprobs = await self._compute_logprobs(list(prompt_ids), list(response_ids), **kwargs)
         if len(logprobs) != len(response_ids):
             raise RuntimeError(f"teacher returned {len(logprobs)} logprobs for {len(response_ids)} response tokens")
         missing = [i for i, value in enumerate(logprobs) if value is None]
@@ -87,7 +99,9 @@ class TeacherLogprobClient(abc.ABC):
         return logprobs
 
     @abc.abstractmethod
-    async def _compute_logprobs(self, prompt_ids: List[int], response_ids: List[int]) -> List[Optional[float]]:
+    async def _compute_logprobs(
+        self, prompt_ids: List[int], response_ids: List[int], *, mm_inputs: dict[str, Any] | None = None
+    ) -> List[Optional[float]]:
         """Backend-specific request. Called by ``compute_logprobs``; do not call directly.
 
         Must return the teacher's log-probability of each response token, in order: a float, or ``None``
@@ -160,6 +174,9 @@ class VLLMTeacherClient(TeacherLogprobClient):
         max_concurrency: int = 32,
         request_timeout_s: float = 120.0,
         max_retries: int = 3,
+        mm_feature_builder: Callable[[list[ImageCut]], dict[str, Any]] | None = None,
+        image_token_id: int | None = None,
+        spatial_merge_size: int | None = None,
     ):
         super().__init__(max_concurrency=max_concurrency)
         if not model_name:
@@ -167,6 +184,10 @@ class VLLMTeacherClient(TeacherLogprobClient):
         self._model_name = model_name
         self._server_url = normalize_server_url(server_url)
         self._completions_url = f"{self._server_url}/v1/completions"
+        self._generate_url = f"{self._server_url}/inference/v1/generate"
+        self._mm_feature_builder = mm_feature_builder
+        self._image_token_id = image_token_id
+        self._spatial_merge_size = spatial_merge_size
         self._headers = {"Content-Type": "application/json"}
         self._timeout = aiohttp.ClientTimeout(total=request_timeout_s)
         self._max_retries = max(0, max_retries)
@@ -188,13 +209,15 @@ class VLLMTeacherClient(TeacherLogprobClient):
             self._sessions[loop] = session
         return session
 
-    async def _post(self, body: Dict[str, Any]) -> Dict[str, Any]:
+    async def _post(self, body: Dict[str, Any], *, url: str | None = None) -> Dict[str, Any]:
         """POST ``body`` to the endpoint, retrying transient failures on it with exponential backoff."""
-        url = self._completions_url
+        url = url or self._completions_url
         session = await self._get_session()
         for attempt in range(self._max_retries + 1):
             try:
-                async with session.post(url, json=body) as resp:
+                async with session.post(url, json=body, allow_redirects=False) as resp:
+                    if 300 <= resp.status < 400:
+                        raise RuntimeError(f"teacher HTTP redirect {resp.status} from {url} refused")
                     if resp.status in _HTTP_RETRY_STATUSES:
                         raise aiohttp.ClientResponseError(
                             resp.request_info, resp.history, status=resp.status, message=await resp.text()
@@ -212,24 +235,41 @@ class VLLMTeacherClient(TeacherLogprobClient):
                 await asyncio.sleep(delay)
         raise AssertionError("unreachable")
 
-    async def _compute_logprobs(self, prompt_ids: List[int], response_ids: List[int]) -> List[Optional[float]]:
-        body = {
-            "model": self._model_name,
-            "prompt": prompt_ids + response_ids,
-            "max_tokens": 1,
-            "temperature": 1.0,
-            "prompt_logprobs": 0,
-        }
-        response = await self._post(body)
-        choices = response.get("choices") or []
-        if not choices:
-            raise RuntimeError(f"vLLM returned no choices: {response!r}")
-        prompt_logprobs = choices[0].get("prompt_logprobs")
+    async def _compute_logprobs(
+        self, prompt_ids: List[int], response_ids: List[int], *, mm_inputs: dict[str, Any] | None = None
+    ) -> List[Optional[float]]:
+        token_ids = prompt_ids + response_ids
+        sampling = {"max_tokens": 1, "temperature": 1.0, "prompt_logprobs": 0}
+        if mm_inputs:
+            build = self._mm_feature_builder
+            if build is None or self._image_token_id is None or self._spatial_merge_size is None:
+                raise ValueError("image scoring requires mm_feature_builder, image_token_id and spatial_merge_size")
+            cuts = cut_row_images(
+                token_ids, **mm_inputs, image_token_id=self._image_token_id, spatial_merge_size=self._spatial_merge_size
+            )
+            features = await asyncio.to_thread(build, cuts)
+            if set(features) != {"mm_hashes", "mm_placeholders", "kwargs_data"}:
+                raise ValueError("unexpected multimodal feature keys")
+            body = {
+                "model": self._model_name,
+                "token_ids": token_ids,
+                "features": features,
+                "sampling_params": sampling,
+            }
+            response = await self._post(body, url=self._generate_url)
+            prompt_logprobs = response.get("prompt_logprobs")
+        else:
+            body = {"model": self._model_name, "prompt": token_ids, **sampling}
+            response = await self._post(body)
+            choices = response.get("choices") or []
+            if not choices:
+                raise RuntimeError(f"vLLM returned no choices: {response!r}")
+            prompt_logprobs = choices[0].get("prompt_logprobs")
         if prompt_logprobs is None:
             raise RuntimeError(
                 "vLLM returned no prompt_logprobs; the server must accept the prompt_logprobs completions parameter"
             )
-        expected = len(prompt_ids) + len(response_ids)
+        expected = len(token_ids)
         if len(prompt_logprobs) != expected:
             raise RuntimeError(f"vLLM returned {len(prompt_logprobs)} prompt logprobs for {expected} tokens")
         tail = list(prompt_logprobs)[-len(response_ids) :]
@@ -281,7 +321,11 @@ class SkyRLTeacherClient(TeacherLogprobClient):
     def server_setup(self) -> Optional["InferenceServerSetup"]:
         return self._server_setup
 
-    async def _compute_logprobs(self, prompt_ids: List[int], response_ids: List[int]) -> List[Optional[float]]:
+    async def _compute_logprobs(
+        self, prompt_ids: List[int], response_ids: List[int], *, mm_inputs: dict[str, Any] | None = None
+    ) -> List[Optional[float]]:
+        if mm_inputs:
+            raise NotImplementedError("SkyRLTeacherClient does not support image scoring")
         token_ids = prompt_ids + response_ids
         response = await self._client.sample(
             {
