@@ -399,7 +399,10 @@ def test_validate_opd_cfg_accepts_each_backend_with_its_own_fields():
         ),
         (["trainer.teacher.model=m", "trainer.algorithm.advantage_estimator=gae"], "needs a task reward"),
         (["trainer.teacher.model=m", "trainer.algorithm.opd.kl_coef=-1"], "kl_coef"),
-        (["trainer.teacher.model=m", "generator.step_wise_trajectories=true"], "step_wise"),
+        (
+            ["trainer.teacher.model=m", "generator.step_wise_trajectories=true", "generator.merge_stepwise_output=true"],
+            "step_wise",
+        ),
     ],
 )
 def test_validate_opd_cfg_rejects(overrides, message):

@@ -234,8 +234,8 @@ def validate_opd_cfg(cfg) -> None:
             "advantages are the critic's whitened value residuals, not zeros, and they would replace the teacher "
             "signal. Pure distillation needs a reward-only estimator such as grpo."
         )
-    if cfg.generator.step_wise_trajectories:
-        raise ValueError("step_wise_trajectories are not yet supported with OPD")
+    if cfg.generator.step_wise_trajectories and cfg.generator.merge_stepwise_output:
+        raise ValueError("OPD scores each step separately, so step_wise_trajectories requires merge_stepwise_output=false")
 
     sampling = cfg.generator.sampling_params
     if sampling.temperature != 1.0 or sampling.top_p != 1.0 or sampling.top_k != -1:
