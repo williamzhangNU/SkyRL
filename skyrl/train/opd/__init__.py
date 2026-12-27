@@ -13,28 +13,32 @@ Entry point: ``skyrl.train.entrypoints.main_opd``; read run scripts and document
 - ``utils``: the pure helpers (batch splitting, padding, the advantage term).
 """
 
-from skyrl.train.opd.config import (
-    TEACHER_BACKENDS,
-    OPDAlgorithmConfig,
-    OPDConfig,
-    OPDExpConfig,
-    OPDTrainerConfig,
-    TeacherConfig,
-    validate_opd_cfg,
-)
-from skyrl.train.opd.teacher_client import (
-    SkyRLTeacherClient,
-    TeacherLogprobClient,
-    VLLMTeacherClient,
-)
-from skyrl.train.opd.teacher_launch import launch_teacher
-from skyrl.train.opd.trainer import OPDTrainer
-from skyrl.train.opd.utils import (
-    TEACHER_LOGPROBS_KEY,
-    apply_opd_to_advantages,
-    pad_teacher_logprobs,
-    split_generator_input,
-)
+from importlib import import_module
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from skyrl.train.opd.config import (
+        TEACHER_BACKENDS,
+        OPDAlgorithmConfig,
+        OPDConfig,
+        OPDExpConfig,
+        OPDTrainerConfig,
+        TeacherConfig,
+        validate_opd_cfg,
+    )
+    from skyrl.train.opd.teacher_client import (
+        SkyRLTeacherClient,
+        TeacherLogprobClient,
+        VLLMTeacherClient,
+    )
+    from skyrl.train.opd.teacher_launch import launch_teacher
+    from skyrl.train.opd.trainer import OPDTrainer
+    from skyrl.train.opd.utils import (
+        TEACHER_LOGPROBS_KEY,
+        apply_opd_to_advantages,
+        pad_teacher_logprobs,
+        split_generator_input,
+    )
 
 __all__ = [
     "TEACHER_BACKENDS",
@@ -54,3 +58,34 @@ __all__ = [
     "pad_teacher_logprobs",
     "split_generator_input",
 ]
+
+_EXPORTS = {
+    "TEACHER_BACKENDS": "config",
+    "OPDAlgorithmConfig": "config",
+    "OPDConfig": "config",
+    "OPDExpConfig": "config",
+    "OPDTrainerConfig": "config",
+    "TeacherConfig": "config",
+    "validate_opd_cfg": "config",
+    "TEACHER_LOGPROBS_KEY": "utils",
+    "SkyRLTeacherClient": "teacher_client",
+    "TeacherLogprobClient": "teacher_client",
+    "VLLMTeacherClient": "teacher_client",
+    "launch_teacher": "teacher_launch",
+    "OPDTrainer": "trainer",
+    "apply_opd_to_advantages": "utils",
+    "pad_teacher_logprobs": "utils",
+    "split_generator_input": "utils",
+}
+
+
+def __getattr__(name: str):
+    if name not in _EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(f".{_EXPORTS[name]}", __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
