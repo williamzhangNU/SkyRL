@@ -232,14 +232,6 @@ class DistributedTorchRayActor:
 
     # TODO(tgriggs): For numa affinity, pass in the Worker._local_rank for the second arg here. Distinguish 'rank' and 'local_rank' differ here.
     def _set_numa_affinity(self, rank):
-        def local_rank_to_real_gpu_id(local_rank):
-            cuda_visible_devices = [
-                int(x) for x in os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7").split(",")
-            ]
-            return cuda_visible_devices[local_rank]
-
-        rank = local_rank_to_real_gpu_id(rank)
-
         global _SET_AFFINITY
         if _SET_AFFINITY:
             return
