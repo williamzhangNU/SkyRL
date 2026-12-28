@@ -25,6 +25,7 @@ import torch
 import torch.distributed as dist
 
 from skyrl.backends.skyrl_train.utils.packed_tensor import lengths_from_offsets
+from skyrl.train.config.config import validate_positive_temperature
 from skyrl.train.fused_lm_head import FusedLmHeadBackend
 
 
@@ -858,6 +859,7 @@ def from_parallel_hidden_to_logprobs(
     """
     if entropy_requires_grad and not return_entropy:
         raise ValueError("entropy_requires_grad=True requires return_entropy=True")
+    temperature = validate_positive_temperature(temperature, "temperature")
     if temperature != 1.0 and softcap is None:
         lm_head_weight = lm_head_weight / temperature
     if active_mask is not None:
@@ -993,6 +995,7 @@ def from_parallel_hidden_to_logprobs_packed_sequences(
     """
     if entropy_requires_grad and not return_entropy:
         raise ValueError("entropy_requires_grad=True requires return_entropy=True")
+    temperature = validate_positive_temperature(temperature, "temperature")
     if temperature != 1.0 and softcap is None:
         lm_head_weight = lm_head_weight / temperature
     if active_mask is not None:

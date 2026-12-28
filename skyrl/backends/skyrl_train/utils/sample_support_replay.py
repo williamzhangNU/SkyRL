@@ -21,6 +21,7 @@ from skyrl.backends.skyrl_train.utils.sample_support import (
     align_sample_support_row_ids,
     packed_support_logprobs,
 )
+from skyrl.train.config.config import validate_positive_temperature
 
 
 def missing_sample_support_message(backend: str) -> str:
@@ -589,8 +590,7 @@ def sample_support_scores(
     support_ids = support.columns[SampleSupportColumn.TOKEN_IDS]
     if support_ids.dtype != SAMPLE_SUPPORT_TORCH_DTYPE:
         raise ValueError(f"sample support must use {SAMPLE_SUPPORT_TORCH_DTYPE} vocab ids, got {support_ids.dtype}")
-    if temperature <= 0:
-        raise ValueError(f"temperature must be positive, got {temperature}")
+    temperature = validate_positive_temperature(temperature, "temperature")
     if entropy_requires_grad and not compute_entropy:
         raise ValueError("entropy gradients require compute_entropy=True")
     member_logprobs = packed_support_logprobs(support)

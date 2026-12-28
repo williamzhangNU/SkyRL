@@ -86,6 +86,7 @@ from skyrl.backends.skyrl_train.workers.worker_utils import (
     compute_minibatch_rollout_logprob_diff_metrics,
 )
 from skyrl.train.config import TrainerConfig
+from skyrl.train.config.config import validate_positive_temperature
 from skyrl.train.fused_lm_head import FusedLmHeadBackend
 
 
@@ -428,6 +429,7 @@ class MegatronModelWrapper:
         Returns:
             torch.Tensor of concatenated log-probs across micro-batches (valid on pipeline last stage only).
         """
+        temperature = validate_positive_temperature(temperature, "temperature")
         if self.is_vlm:
             self._assert_vlm_supported()
         forward_backward_func = get_forward_backward_func()
@@ -718,6 +720,7 @@ class MegatronModelWrapper:
         Returns:
             List[dict]: one metrics dict per micro-batch in order.
         """
+        temperature = validate_positive_temperature(temperature, "temperature")
         if self.is_vlm:
             self._assert_vlm_supported()
         forward_backward_func = get_forward_backward_func()

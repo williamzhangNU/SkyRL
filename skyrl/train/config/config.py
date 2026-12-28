@@ -8,6 +8,8 @@ can be constructed from a Hydra DictConfig via SkyRLTrainConfig.from_dict_config
 import copy
 import dataclasses
 import json
+import math
+import numbers
 import os
 import typing
 from abc import ABC
@@ -25,6 +27,19 @@ from skyrl_gym.envs.sql.env import Text2SQLEnvConfig
 # ---------------------------------------------------------------------------
 # Data
 # ---------------------------------------------------------------------------
+
+
+def validate_positive_temperature(temperature: Any, name: str = "temperature") -> float:
+    """Validate that a logit-scaling temperature is a finite positive real number."""
+    if isinstance(temperature, bool) or not isinstance(temperature, numbers.Real):
+        raise ValueError(f"{name} must be positive and finite (temperature > 0), got {temperature!r}")
+    try:
+        value = float(temperature)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be positive and finite (temperature > 0), got {temperature!r}") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be positive and finite (temperature > 0), got {temperature!r}")
+    return value
 
 
 @dataclass
@@ -1253,6 +1268,10 @@ class AlgorithmConfig(BaseConfig):
     Must be set explicitly for that reduction mode; otherwise can remain ``None``. This often
     matches the model context window / vLLM ``max_model_len`` when that is the intended budget."""
 
+    def __post_init__(self):
+        if self.temperature is not None:
+            self.temperature = validate_positive_temperature(self.temperature, "trainer.algorithm.temperature")
+
 
 # ---------------------------------------------------------------------------
 # Fully Async
@@ -2247,8 +2266,13 @@ class SkyRLTrainConfig(BaseConfig):
 
         # Copy temperature from generator sampling params to algorithm config
         # so workers can access it without needing the generator config
+        temp_name = "trainer.algorithm.temperature"
         if self.trainer.algorithm.temperature is None:
             self.trainer.algorithm.temperature = self.generator.sampling_params.temperature
+            temp_name = "trainer.algorithm.temperature (defaulted from generator.sampling_params.temperature)"
+        self.trainer.algorithm.temperature = validate_positive_temperature(
+            self.trainer.algorithm.temperature, temp_name
+        )
 
         if self.trainer.algorithm.enable_sample_support_replay:
             if not self.generator.inference_engine.enable_return_sample_support_set:

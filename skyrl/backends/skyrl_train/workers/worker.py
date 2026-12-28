@@ -77,6 +77,7 @@ from skyrl.env_vars import (
 )
 from skyrl.tinker import types as tinker_types
 from skyrl.train.config import TorchProfilerConfig, TrainerConfig
+from skyrl.train.config.config import validate_positive_temperature
 from skyrl.train.dataset.replay_buffer import Experience
 from skyrl.train.utils import deadline
 from skyrl.train.utils.utils import (
@@ -349,6 +350,7 @@ class Worker(DistributedTorchRayActor):
 
         if self.cfg.algorithm.temperature is None:
             raise ValueError("`cfg.algorithm.temperature` must be set")
+        validate_positive_temperature(self.cfg.algorithm.temperature, "cfg.algorithm.temperature")
 
     def init_model(self, *args, **kwargs):
         """Initialize worker state (model, and optimizer if applicable) on worker."""

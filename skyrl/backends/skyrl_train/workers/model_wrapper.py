@@ -56,6 +56,7 @@ from skyrl.backends.skyrl_train.utils.torch_utils import (
     chunked_entropy_from_logits,
     logprobs_from_logits,
 )
+from skyrl.train.config.config import validate_positive_temperature
 
 
 @dataclass(frozen=True)
@@ -493,6 +494,7 @@ class HFModelWrapper(nn.Module):
         With ``centering_weight`` (sample-support replay only), ``output`` also holds the
         canonical-position ``SampleSupportScores`` under ``SCORE_CENTERING_SCORES_KEY``.
         """
+        temperature = validate_positive_temperature(temperature, "temperature")
         support_channels = None
         if centering_weight is not None and not enable_sample_support_replay:
             raise ValueError("score centering requires sample-support replay")

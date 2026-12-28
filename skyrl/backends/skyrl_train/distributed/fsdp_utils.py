@@ -35,6 +35,7 @@ from torch.distributed import DeviceMesh
 from torch.distributed.device_mesh import init_device_mesh
 
 from skyrl.train.config import FSDPConfig
+from skyrl.train.config.config import validate_positive_temperature
 
 if version.parse(torch.__version__) >= version.parse("2.6"):
     from torch.distributed.fsdp import (
@@ -180,8 +181,7 @@ class Fp32HeadLogProbs(torch.autograd.Function):
             )
         if chunk_rows <= 0:
             raise ValueError(f"chunk_rows must be positive, got {chunk_rows!r}")
-        if temperature <= 0:
-            raise ValueError(f"temperature must be positive, got {temperature!r}")
+        temperature = validate_positive_temperature(temperature, "temperature")
 
         dev_type = hidden_states.device.type
         n = hidden_states.shape[0]
