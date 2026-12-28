@@ -339,23 +339,27 @@ class FSDPStrategy(DistributedStrategy):
         from safetensors.torch import save_file
 
         from skyrl.backends.skyrl_train.distributed.fsdp_utils import (
-            layered_summon_lora_params,
+            collect_lora_params,
         )
 
         lora_save_path = os.path.join(ckpt_dir, "lora_adapter")
         peft_config = {}
 
         if self.is_rank_0():
-            io.makedirs(lora_save_path, exist_ok=True)
             peft_config = asdict(model.peft_config.get("default", {}))
             if peft_config:
                 peft_config["task_type"] = peft_config["task_type"].value
                 peft_config["peft_type"] = peft_config["peft_type"].value
                 peft_config["target_modules"] = list(peft_config["target_modules"])
 
-        lora_params = layered_summon_lora_params(model)
+        lora_params = collect_lora_params(model)
+        if not lora_params:
+            raise RuntimeError(
+                f"Expected non-empty LoRA state_dict for adapter checkpoint at {lora_save_path}, got 0 tensors."
+            )
 
         if self.is_rank_0():
+            io.makedirs(lora_save_path, exist_ok=True)
             save_file(lora_params, os.path.join(lora_save_path, "adapter_model.safetensors"))
             with io.open_file(os.path.join(lora_save_path, "adapter_config.json"), "w") as f:
                 json.dump(peft_config, f, ensure_ascii=False, indent=4)
