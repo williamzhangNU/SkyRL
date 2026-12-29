@@ -25,6 +25,7 @@ import abc
 import asyncio
 import math
 import random
+import struct
 import threading
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
@@ -115,12 +116,12 @@ class TeacherLogprobClient(abc.ABC):
                 f"teacher returned no logprob for response position(s) {shown} (token ids "
                 f"{[response_ids[i] for i in shown]}); the teacher's vocabulary may differ from the student's"
             )
-        if not all(math.isfinite(value) for value in logprobs):
-            raise RuntimeError(
-                "teacher returned a non-finite logprob (NaN or infinity); its forward pass is numerically broken "
-                "or a logit processor masked a token"
-            )
-        return logprobs
+        parsed: List[float] = []
+        for value in logprobs:
+            validated = _parse_logprob(value)
+            assert validated is not None
+            parsed.append(validated)
+        return parsed
 
     @abc.abstractmethod
     async def _compute_logprobs(
@@ -137,6 +138,36 @@ class TeacherLogprobClient(abc.ABC):
         return None
 
 
+def _parse_logprob(value: Any) -> Optional[float]:
+    """Validate and convert a single teacher logprob without echoing raw payloads."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RuntimeError(f"teacher returned non-numeric logprob ({type(value).__name__})")
+    try:
+        result = float(value)
+        # pad_teacher_logprobs stores the scores in a float32 tensor.
+        as_float32 = struct.unpack("<f", struct.pack("<f", result))[0]
+    except OverflowError:
+        pass
+    else:
+        if math.isfinite(as_float32):
+            return result
+    raise RuntimeError("teacher returned a non-finite logprob in float32")
+
+
+def _lookup_token_entry(entry: dict[Any, Any], token_id: int) -> Any:
+    if isinstance(token_id, bool) or not isinstance(token_id, int):
+        raise ValueError("token_id must be an integer")
+    str_key = str(token_id)
+    if str_key in entry:
+        return entry[str_key]
+    for key, val in entry.items():
+        if not isinstance(key, bool) and isinstance(key, int) and key == token_id:
+            return val
+    return None
+
+
 def _vllm_prompt_logprob(entry: Any, token_id: int) -> Optional[float]:
     """The logprob of ``token_id`` in one vLLM ``prompt_logprobs`` entry, or ``None`` if it has none.
 
@@ -145,11 +176,13 @@ def _vllm_prompt_logprob(entry: Any, token_id: int) -> Optional[float]:
     alternatives requested, or ``None`` at position 0, which has no context to be scored under. The
     lookup by id works for any k, so a server configured to return more entries is fine.
     """
-    if not isinstance(entry, dict):
+    if entry is None:
         return None
-    value = entry.get(str(token_id), entry.get(token_id))
+    if not isinstance(entry, dict):
+        raise RuntimeError(f"teacher returned malformed prompt_logprobs entry ({type(entry).__name__})")
+    value = _lookup_token_entry(entry, token_id)
     logprob = value.get("logprob") if isinstance(value, dict) else value
-    return None if logprob is None else float(logprob)
+    return _parse_logprob(logprob)
 
 
 def normalize_server_url(server_url: Optional[str]) -> str:
@@ -162,11 +195,15 @@ def normalize_server_url(server_url: Optional[str]) -> str:
     if not url:
         raise ValueError("vLLM teacher needs a server url, e.g. http://host:8000")
     if url.endswith("/v1"):
-        raise ValueError(
-            "server_url is the server root and the client appends /v1/completions; drop the trailing /v1 from "
-            f"{server_url!r}"
-        )
+        raise ValueError("server_url is the server root and the client appends /v1/completions; drop the trailing /v1")
     return url
+
+
+class _TeacherCookieJar(aiohttp.DummyCookieJar):
+    """Skip header parsing, which can log malformed cookie names even with a dummy jar."""
+
+    def update_cookies_from_headers(self, *args, **kwargs) -> None:
+        pass
 
 
 class VLLMTeacherClient(TeacherLogprobClient):
@@ -242,6 +279,7 @@ class VLLMTeacherClient(TeacherLogprobClient):
                 connector = aiohttp.TCPConnector(limit=self._max_concurrency, enable_cleanup_closed=True)
                 session = aiohttp.ClientSession(
                     connector=connector,
+                    cookie_jar=_TeacherCookieJar(),
                     timeout=self._timeout,
                     headers=self._headers,
                     trust_env=False,
@@ -249,35 +287,73 @@ class VLLMTeacherClient(TeacherLogprobClient):
                 self._sessions[loop] = session
             return session
 
+    def _endpoint_route(self, url: str) -> str:
+        if url == self._generate_url:
+            return "/inference/v1/generate"
+        if url == self._completions_url:
+            return "/v1/completions"
+        return "<teacher>"
+
     async def _post(self, body: Dict[str, Any], *, url: str | None = None) -> Dict[str, Any]:
         """POST ``body`` to the endpoint, retrying transient failures on it with exponential backoff."""
         url = url or self._completions_url
+        route = self._endpoint_route(url)
+        last_failure: Optional[str] = None
         for attempt in range(self._max_retries + 1):
             if self._closing:
                 raise RuntimeError("teacher client is closing")
             session = await self._get_session()
+            retry_reason: Optional[str] = None
+            fatal_error: Optional[str] = None
             try:
                 async with session.post(url, json=body, allow_redirects=False) as resp:
                     if 300 <= resp.status < 400:
-                        raise RuntimeError(f"teacher HTTP redirect {resp.status} from {url} refused")
-                    if resp.status in _HTTP_RETRY_STATUSES:
-                        raise aiohttp.ClientResponseError(
-                            resp.request_info, resp.history, status=resp.status, message=await resp.text()
-                        )
-                    if resp.status >= 400:
-                        raise RuntimeError(f"teacher HTTP {resp.status} from {url}: {(await resp.text())[:500]}")
-                    return await resp.json()
-            except (asyncio.TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientResponseError) as exc:
-                if self._closing:
-                    raise RuntimeError("teacher client is closing") from None
+                        fatal_error = f"teacher HTTP redirect {resp.status} on {route} refused"
+                    elif resp.status in _HTTP_RETRY_STATUSES:
+                        retry_reason = f"HTTP {resp.status}"
+                    elif resp.status >= 400:
+                        fatal_error = f"teacher HTTP {resp.status} on {route}"
+                    else:
+                        try:
+                            data = await resp.json()
+                        except (aiohttp.ContentTypeError, ValueError) as exc:
+                            fatal_error = f"teacher request on {route} returned invalid JSON ({type(exc).__name__})"
+                        else:
+                            if not isinstance(data, dict):
+                                fatal_error = (
+                                    f"teacher request on {route} returned non-object JSON ({type(data).__name__})"
+                                )
+                            else:
+                                return data
+            except asyncio.TimeoutError:
+                retry_reason = "TimeoutError"
+            except (UnicodeError, aiohttp.InvalidURL) as exc:
+                fatal_error = f"teacher request on {route} failed ({type(exc).__name__})"
+            except aiohttp.ClientResponseError as exc:
+                if exc.status in _HTTP_RETRY_STATUSES:
+                    retry_reason = f"HTTP {exc.status}"
+                else:
+                    fatal_error = f"teacher HTTP {exc.status} on {route}"
+            except aiohttp.ClientError as exc:
+                retry_reason = type(exc).__name__
+
+            if self._closing:
+                raise RuntimeError("teacher client is closing")
+
+            if fatal_error is not None:
+                raise RuntimeError(fatal_error)
+
+            if retry_reason is not None:
+                last_failure = retry_reason
                 if attempt >= self._max_retries:
-                    raise RuntimeError(
-                        f"teacher request to {url} failed after {attempt + 1} attempt(s): {exc}"
-                    ) from exc
+                    break
                 delay = min(8.0, 0.5 * (2**attempt)) * (1.0 + 0.25 * random.random())
-                logger.warning(f"teacher request to {url} failed ({exc}); retrying in {delay:.1f}s")
+                logger.warning(f"teacher request on {route} failed ({retry_reason}); retrying in {delay:.1f}s")
                 await asyncio.sleep(delay)
-        raise AssertionError("unreachable")
+
+        raise RuntimeError(
+            f"teacher request on {route} failed after {self._max_retries + 1} attempt(s): {last_failure}"
+        )
 
     async def _compute_logprobs(
         self, prompt_ids: List[int], response_ids: List[int], *, mm_inputs: dict[str, Any] | None = None
@@ -305,13 +381,17 @@ class VLLMTeacherClient(TeacherLogprobClient):
         else:
             body = {"model": self._model_name, "prompt": token_ids, **sampling}
             response = await self._post(body)
-            choices = response.get("choices") or []
-            if not choices:
-                raise RuntimeError(f"vLLM returned no choices: {response!r}")
+            choices = response.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise RuntimeError("teacher response missing choices[0].prompt_logprobs")
             prompt_logprobs = choices[0].get("prompt_logprobs")
         if prompt_logprobs is None:
             raise RuntimeError(
                 "vLLM returned no prompt_logprobs; the server must accept the prompt_logprobs completions parameter"
+            )
+        if not isinstance(prompt_logprobs, (list, tuple)):
+            raise RuntimeError(
+                f"teacher response prompt_logprobs must be a sequence ({type(prompt_logprobs).__name__})"
             )
         expected = len(token_ids)
         if len(prompt_logprobs) != expected:
@@ -415,12 +495,16 @@ class SkyRLTeacherClient(TeacherLogprobClient):
         prompt_logprobs = response.get("prompt_logprobs")
         if prompt_logprobs is None:
             raise RuntimeError("the teacher deployment returned no prompt_logprobs")
+        if not isinstance(prompt_logprobs, (list, tuple)):
+            raise RuntimeError(
+                f"the teacher deployment returned non-sequence prompt_logprobs ({type(prompt_logprobs).__name__})"
+            )
         if len(prompt_logprobs) != len(token_ids):
             raise RuntimeError(
                 f"the teacher deployment returned {len(prompt_logprobs)} prompt logprobs for {len(token_ids)} tokens"
             )
         tail = list(prompt_logprobs)[-len(response_ids) :]
-        return [None if value is None else float(value) for value in tail]
+        return [_parse_logprob(value) for value in tail]
 
     async def aclose(self) -> None:
         # TODO (kyuds): consider gracefully shutting down the deployment in server_setup here (router,
