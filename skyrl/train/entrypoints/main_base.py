@@ -379,6 +379,8 @@ class BasePPOExp:
                     except Exception as finalization_error:
                         logger.warning(f"Could not finalize run metrics: {finalization_error}")
 
+            # OPD bounds its drain before returning. asyncio.run still waits for any remaining
+            # tasks at shutdown, so generators and teachers must cooperate with cancellation.
             asyncio.run(train_and_finalize())
             status = "success"
         except Exception as e:

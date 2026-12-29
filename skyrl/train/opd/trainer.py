@@ -12,9 +12,10 @@
 import asyncio
 import inspect
 import time
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import torch
+from loguru import logger
 from tqdm.asyncio import tqdm
 
 from skyrl.backends.skyrl_train.training_batch import TrainingInputBatch
@@ -28,6 +29,117 @@ from skyrl.train.opd.utils import (
     split_generator_input,
 )
 from skyrl.train.trainer import RayPPOTrainer
+
+_TASK_DRAIN_TIMEOUT_S: float = 10.0
+_TASK_DRAIN_CANCEL_TIMEOUT_S: float = 1.0
+_TEACHER_CLOSE_TIMEOUT_S: float = 10.0
+_TEACHER_CLOSE_CANCEL_TIMEOUT_S: float = 2.0
+
+
+def _consume_task_exception(task: asyncio.Task) -> None:
+    if not task.cancelled():
+        exc = task.exception()
+        if exc is not None:
+            logger.warning(f"cancelled OPD task raised after drain timeout: {type(exc).__name__}")
+
+
+def _task_failure(task: asyncio.Task) -> Optional[BaseException]:
+    """Return the task's exception or exact ``CancelledError``, or ``None`` if it succeeded."""
+    if task.cancelled():
+        try:
+            task.result()
+        except asyncio.CancelledError as exc:
+            return exc
+    return task.exception()
+
+
+async def _wait_bounded(tasks: List[asyncio.Task], timeout: float) -> Optional[asyncio.CancelledError]:
+    """Wait through caller cancellation without resetting the deadline or cancelling the children."""
+    deadline = time.monotonic() + timeout
+    cancelled = None
+    while any(not task.done() for task in tasks):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            await asyncio.wait(tasks, timeout=remaining)
+            break
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancelled = exc
+    return cancelled
+
+
+async def _cancel_and_drain(tasks: List[asyncio.Task], primary_task: Optional[asyncio.Task]) -> None:
+    """Give siblings a bounded cleanup window, then interrupt slow cooperative cleanup."""
+    for timeout in (_TASK_DRAIN_TIMEOUT_S, _TASK_DRAIN_CANCEL_TIMEOUT_S):
+        pending = [task for task in tasks if not task.done()]
+        if not pending:
+            break
+        for task in pending:
+            task.cancel()
+        await _wait_bounded(pending, timeout)
+
+    for task in tasks:
+        if not task.done():
+            task.add_done_callback(_consume_task_exception)
+            logger.warning("timed out draining a cancelled OPD task")
+        elif not task.cancelled():
+            exc = task.exception()
+            if exc is not None and task is not primary_task:
+                logger.warning(f"cancelled OPD task raised during cleanup: {type(exc).__name__}")
+
+
+async def _gather_or_cancel(
+    coros,
+    *,
+    failures: Optional[dict[asyncio.Task, BaseException]] = None,
+    tqdm_kwargs: Optional[dict] = None,
+) -> List[Any]:
+    """Cancel and drain siblings on the first failure, including caller or child cancellation."""
+    coro_list = list(coros)
+    if not coro_list:
+        return []
+    pbar = tqdm(total=len(coro_list), **tqdm_kwargs) if tqdm_kwargs is not None else None
+    tasks: List[asyncio.Task] = []
+    primary_task = None
+    try:
+        for coro in coro_list:
+            tasks.append(asyncio.create_task(coro))
+
+        task_index = {task: idx for idx, task in enumerate(tasks)}
+        pending = set(tasks)
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in sorted(done, key=task_index.__getitem__):
+                failure = _task_failure(task)
+                if failure is not None:
+                    primary_task = task
+                    if failures is not None:
+                        failures[asyncio.current_task()] = failure
+                    raise failure
+            if pbar is not None:
+                pbar.update(len(done))
+        return [task.result() for task in tasks]
+    except BaseException as exc:
+        # A group may already be draining a failed row. Only failures selected before
+        # we initiate cancellation count, never exceptions raised by child cleanup.
+        earlier_failure = None
+        if isinstance(exc, asyncio.CancelledError) and primary_task is None and failures:
+            for task in tasks:
+                if task in failures:
+                    primary_task = task
+                    earlier_failure = failures[task]
+                    break
+        await _cancel_and_drain(tasks, primary_task)
+        if earlier_failure is not None:
+            raise earlier_failure from None
+        raise
+    finally:
+        for coro in coro_list[len(tasks) :]:
+            coro.close()
+        if pbar is not None:
+            pbar.close()
 
 
 class OPDTrainer(RayPPOTrainer):
@@ -43,12 +155,41 @@ class OPDTrainer(RayPPOTrainer):
             {"disable_tqdm": True} if "disable_tqdm" in inspect.signature(self.generator.generate).parameters else {}
         )
 
+    async def _close_teacher_client(self) -> Optional[asyncio.CancelledError]:
+        try:
+            close_task = asyncio.ensure_future(self.teacher_client.aclose())
+        except Exception as exc:
+            logger.warning(f"teacher client close failed: {type(exc).__name__}")
+            return None
+        cancelled = await _wait_bounded([close_task], _TEACHER_CLOSE_TIMEOUT_S)
+        if not close_task.done():
+            logger.warning("teacher client close timed out")
+            close_task.cancel()
+            during_cancel = await _wait_bounded([close_task], _TEACHER_CLOSE_CANCEL_TIMEOUT_S)
+            cancelled = cancelled or during_cancel
+
+        if not close_task.done():
+            close_task.cancel()
+            close_task.add_done_callback(_consume_task_exception)
+            logger.warning("timed out waiting for teacher client close after cancellation")
+        elif close_task.cancelled():
+            logger.warning("teacher client close was cancelled")
+        elif (exc := close_task.exception()) is not None:
+            logger.warning(f"teacher client close failed: {type(exc).__name__}")
+        return cancelled
+
     async def train(self):
         """Close the teacher client's network sessions after the training loop terminates."""
+        primary_exc: Optional[BaseException] = None
         try:
             await super().train()
+        except BaseException as exc:
+            primary_exc = exc
+            raise
         finally:
-            await self.teacher_client.aclose()
+            cancelled_exc = await self._close_teacher_client()
+            if cancelled_exc is not None and primary_exc is None:
+                raise cancelled_exc
 
     async def generate_on_input_batch(self, input_batch: GeneratorInput) -> GeneratorOutput:
         """Generate every prompt's group concurrently; score each group under the teacher as it finishes.
@@ -62,6 +203,7 @@ class OPDTrainer(RayPPOTrainer):
         groups = split_generator_input(input_batch, self.cfg.generator.n_samples_per_prompt)
         rollout_done_times: List[float] = []
         teacher_times: List[float] = []
+        failures: dict[asyncio.Task, BaseException] = {}
 
         async def generate_and_score(group: GeneratorInput) -> GeneratorOutput:
             output: GeneratorOutput = await self.generator.generate(group, **self._generate_kwargs)
@@ -90,16 +232,21 @@ class OPDTrainer(RayPPOTrainer):
                 return await self.teacher_client.compute_logprobs(prompt_ids, response_ids)
 
             rows = zip(output["prompt_token_ids"], output["response_ids"], strict=True)
-            output[TEACHER_LOGPROBS_KEY] = list(await asyncio.gather(*(score(i, *row) for i, row in enumerate(rows))))
+            output[TEACHER_LOGPROBS_KEY] = await _gather_or_cancel(
+                (score(i, *row) for i, row in enumerate(rows)), failures=failures
+            )
             rollout_done_times.append(rollout_done)
             teacher_times.append(time.monotonic() - rollout_done)
             return output
 
-        outputs = await tqdm.gather(
-            *(generate_and_score(group) for group in groups),
-            desc="Generating and scoring groups",
-            miniters=max(1, len(groups) // 10),
-            mininterval=5,
+        outputs = await _gather_or_cancel(
+            (generate_and_score(group) for group in groups),
+            failures=failures,
+            tqdm_kwargs={
+                "desc": "Generating and scoring groups",
+                "miniters": max(1, len(groups) // 10),
+                "mininterval": 5,
+            },
         )
         done = time.monotonic()
 
