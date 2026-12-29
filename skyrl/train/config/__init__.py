@@ -38,6 +38,7 @@ from skyrl.train.config.config import (
     TrainerConfig,
     get_config_as_dict,
     get_config_as_yaml_str,
+    get_sanitized_config_dict,
     make_config,
 )
 from skyrl.train.config.sft_config import (
@@ -88,6 +89,7 @@ __all__ = [
     "make_config",
     "get_config_as_dict",
     "get_config_as_yaml_str",
+    "get_sanitized_config_dict",
     "SFTConfig",
     "SFTPlacementConfig",
     "TrainOnWhat",

@@ -3,7 +3,6 @@ import math
 import os
 import shutil
 from collections import defaultdict
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -52,7 +51,7 @@ from skyrl.backends.skyrl_train.workers.worker import PPORayActorGroup
 from skyrl.backends.skyrl_train.workers.worker_dispatch import WorkerDispatch
 from skyrl.backends.skyrl_train.workers.worker_utils import reduce_metrics
 from skyrl.env_vars import SKYRL_RAY_PG_TIMEOUT_IN_S
-from skyrl.train.config import SkyRLTrainConfig
+from skyrl.train.config import SkyRLTrainConfig, get_sanitized_config_dict
 from skyrl.train.dataset import PromptDataset
 from skyrl.train.dataset.preprocess import (
     compute_prompt_boundaries,
@@ -1882,7 +1881,7 @@ class RayPPOTrainer:
         # Save additional trainer state
         trainer_state = {
             "global_step": self.global_step,
-            "config": asdict(self.cfg),
+            "config": get_sanitized_config_dict(self.cfg),
         }
         trainer_state_path = os.path.join(global_step_folder, "trainer_state.pt")
         with io.open_file(trainer_state_path, "wb") as f:

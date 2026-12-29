@@ -13,12 +13,14 @@ import numbers
 import os
 import typing
 from abc import ABC
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Annotated, Any, Dict, List, Literal, Optional, Type, TypeVar, Union
 
 import yaml
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from skyrl.train.fused_lm_head import FUSED_LM_HEAD_BACKENDS, FusedLmHeadBackend
 from skyrl_gym.envs.search.env import SearchEnvConfig
@@ -2553,11 +2555,111 @@ def make_config(
     return dataclass(type("_CustomSkyRLTrainConfig", (SkyRLTrainConfig,), ns))
 
 
+_IMMUTABLE_CONFIG_LEAVES = (type(None), bool, int, float, str, bytes, Path, Enum)
+
+
+def _is_teacher_server_url_key(key: Any) -> bool:
+    if not isinstance(key, str):
+        return False
+    return (
+        key == "teacher.server_url"
+        or key.endswith(".teacher.server_url")
+        or key == "teacher/server_url"
+        or key.endswith("/teacher/server_url")
+    )
+
+
+def _map_config_sequence(obj: Any, visit: typing.Callable[[Any], Any]) -> Any:
+    items = [visit(item) for item in obj]
+    if isinstance(obj, list):
+        return items
+    if isinstance(obj, tuple):
+        return type(obj)(*items) if hasattr(obj, "_fields") else tuple(items)
+    try:
+        return type(obj)(items)
+    except TypeError:
+        # A set element can become an unhashable dict after normalizing a dataclass.
+        return items if isinstance(obj, set) else tuple(items)
+
+
+def _project_config(cfg: Any, urls: set[str], *, resolve: bool) -> Any:
+    """Collect endpoint values and project the config without retaining live containers."""
+    ancestors: set[int] = set()
+
+    def visit(obj: Any, *, teacher: bool = False) -> Any:
+        if isinstance(obj, _IMMUTABLE_CONFIG_LEAVES):
+            return obj
+        obj_id = id(obj)
+        if obj_id in ancestors:
+            return "<cycle>"
+        ancestors.add(obj_id)
+        try:
+            if isinstance(obj, (DictConfig, ListConfig)):
+                try:
+                    container = OmegaConf.to_container(obj, resolve=resolve)
+                except Exception:
+                    if not resolve:
+                        raise
+                    container = OmegaConf.to_container(obj, resolve=False)
+                return visit(container, teacher=teacher)
+
+            if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+                teacher = teacher or type(obj).__name__ == "TeacherConfig"
+                obj = {f.name: getattr(obj, f.name) for f in dataclasses.fields(obj)}
+
+            if isinstance(obj, Mapping):
+                out = {}
+                for key, value in obj.items():
+                    if (teacher and key == "server_url") or _is_teacher_server_url_key(key):
+                        if isinstance(value, str):
+                            urls.add(value)
+                        out[key] = None
+                    else:
+                        out[key] = visit(value, teacher=key == "teacher")
+                return out
+
+            if isinstance(obj, (list, tuple, set, frozenset)):
+                return _map_config_sequence(obj, visit)
+
+            if resolve:
+                try:
+                    return copy.deepcopy(obj)
+                except Exception:
+                    return "<non-serializable>"
+            return None
+        finally:
+            ancestors.remove(obj_id)
+
+    return visit(cfg)
+
+
+def _redact_endpoint_aliases(obj: Any, urls: set[str]) -> Any:
+    if isinstance(obj, str) and obj in urls:
+        return None
+    if isinstance(obj, dict):
+        return {key: _redact_endpoint_aliases(value, urls) for key, value in obj.items()}
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return _map_config_sequence(obj, lambda value: _redact_endpoint_aliases(value, urls))
+    return obj
+
+
 def get_config_as_dict(cfg: Union[dict, BaseConfig]) -> dict:
     if isinstance(cfg, dict):
         return cfg
     return asdict(cfg)
 
 
+def get_sanitized_config_dict(cfg: Union[Mapping, BaseConfig, DictConfig]) -> dict:
+    """Return a normalized dict copy of ``cfg`` with teacher endpoint URLs redacted."""
+    # Collect raw values across the entire input before any OmegaConf interpolation.
+    # Also collect resolved endpoints when the teacher field itself aliases another key.
+    urls: set[str] = set()
+    _project_config(cfg, urls, resolve=False)
+    sanitized = _project_config(cfg, urls, resolve=True)
+    if not isinstance(sanitized, dict):
+        return {}
+    return _redact_endpoint_aliases(sanitized, urls) if urls else sanitized
+
+
 def get_config_as_yaml_str(cfg: BaseConfig) -> str:
-    return yaml.dump(asdict(cfg))
+    return yaml.dump(get_sanitized_config_dict(cfg))

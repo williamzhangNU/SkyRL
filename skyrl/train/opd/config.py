@@ -10,6 +10,7 @@ Adds two blocks to the standard config and changes two algorithm defaults:
   ``policy_loss_type`` to ``"importance_sampling"``.
 """
 
+import os
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -29,6 +30,17 @@ from skyrl.train.config.config import BaseConfig
 from skyrl.train.opd.teacher_client import normalize_server_url
 
 TEACHER_BACKENDS = ("skyrl", "vllm")
+TEACHER_SERVER_URL_ENV_VAR = "SKYRL_TEACHER_SERVER_URL"
+
+
+def resolve_teacher_server_url(server_url: Optional[str]) -> Optional[str]:
+    """Return ``server_url`` when set, otherwise fall back to ``SKYRL_TEACHER_SERVER_URL``."""
+    if server_url is not None and server_url.strip():
+        return server_url
+    env_url = os.environ.get(TEACHER_SERVER_URL_ENV_VAR)
+    if env_url is not None and env_url.strip():
+        return env_url
+    return server_url
 
 
 @dataclass
@@ -84,7 +96,9 @@ class TeacherConfig(BaseConfig):
     """Root URL of the one vLLM endpoint serving the teacher for ``backend="vllm"``, e.g. ``"http://host:8000"``.
     A single server, a data-parallel one, or a router in front of several (SkyRL's ``serve`` entrypoint
     starts one and logs it as ``proxy_url``); spreading requests over replicas is the endpoint's job. The
-    client appends ``/v1/completions``, so leave off a trailing ``/v1``."""
+    client appends ``/v1/completions``, so leave off a trailing ``/v1``. When omitted, falls back to the
+    ``SKYRL_TEACHER_SERVER_URL`` environment variable (preferred over a literal CLI flag so Ray job metadata
+    captured from driver argv does not record endpoint URLs or credentials)."""
     max_concurrency: int = 32
     """Maximum teacher requests in flight, for every backend.
     A launched teacher is also capped by its ``RemoteInferenceClient``'s per-engine limit
@@ -191,9 +205,12 @@ def validate_opd_cfg(cfg) -> None:
     if teacher.backend == "skyrl":
         _validate_launched_teacher(teacher)
     elif teacher.backend == "vllm":
-        if not teacher.server_url:
-            raise ValueError("trainer.teacher.backend='vllm' requires trainer.teacher.server_url")
-        normalize_server_url(teacher.server_url)  # refuses a trailing /v1 before anything launches
+        resolved_url = resolve_teacher_server_url(teacher.server_url)
+        if not resolved_url:
+            raise ValueError(
+                f"trainer.teacher.backend='vllm' requires trainer.teacher.server_url or {TEACHER_SERVER_URL_ENV_VAR}"
+            )
+        normalize_server_url(resolved_url)  # refuses a trailing /v1 before anything launches
         _reject_launch_settings(teacher)
     if teacher.max_concurrency <= 0:
         raise ValueError("trainer.teacher.max_concurrency must be positive")

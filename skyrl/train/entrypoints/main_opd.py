@@ -10,6 +10,16 @@ Usage (teacher launched by the job on its own GPUs):
         data.train_data="['$HOME/data/dapo/dapo-math-17k-cleaned.parquet']" \\
         environment.env_class=aime ...
 
+For an external vLLM teacher, set ``SKYRL_TEACHER_SERVER_URL`` to keep the URL out
+of Ray job metadata. Ray records the driver command line, including any literal
+``trainer.teacher.server_url=...`` override.
+
+    SKYRL_TEACHER_SERVER_URL=http://teacher-host:8000 \\
+    uv run --isolated --extra fsdp -m skyrl.train.entrypoints.main_opd \\
+        trainer.policy.model.path=Qwen/Qwen3-4B-Base \\
+        trainer.teacher.backend=vllm \\
+        trainer.teacher.model=Qwen/Qwen3-32B ...
+
 For more usecases and example scripts, look at
 ``examples/train/on_policy_distillation/``.
 """
@@ -20,7 +30,11 @@ from typing import Optional
 import ray
 
 from skyrl.train.entrypoints.main_base import BasePPOExp
-from skyrl.train.opd.config import OPDExpConfig, validate_opd_cfg
+from skyrl.train.opd.config import (
+    OPDExpConfig,
+    resolve_teacher_server_url,
+    validate_opd_cfg,
+)
 from skyrl.train.opd.teacher_client import (
     SkyRLTeacherClient,
     TeacherLogprobClient,
@@ -46,7 +60,7 @@ class OPDExp(BasePPOExp):
         if teacher.backend == "vllm":
             return VLLMTeacherClient(
                 teacher.model,
-                server_url=teacher.server_url,
+                server_url=resolve_teacher_server_url(teacher.server_url) or "",
                 max_concurrency=teacher.max_concurrency,
                 request_timeout_s=teacher.request_timeout_s,
                 max_retries=teacher.max_retries,
@@ -71,6 +85,12 @@ def skyrl_entrypoint(cfg):
 
 def main() -> None:
     cfg = OPDExpConfig.from_cli_overrides(sys.argv[1:])
+    if cfg.trainer.teacher.backend == "vllm" and not (cfg.trainer.teacher.server_url or "").strip():
+        # Read SKYRL_TEACHER_SERVER_URL into in-memory config so the endpoint stays out of
+        # sys.argv (captured into Ray job metadata via psutil) and out of Ray runtime_env.
+        resolved_url = resolve_teacher_server_url(cfg.trainer.teacher.server_url)
+        if resolved_url:
+            cfg.trainer.teacher.server_url = resolved_url
     validate_cfg(cfg)
     validate_opd_cfg(cfg)
 
