@@ -33,13 +33,14 @@ uv run --isolated --extra fsdp -m skyrl.train.entrypoints.main_opd \
 
 **`vllm`.** One vLLM endpoint you run per teacher model: a single server, or a router in front of several.
 It is scored through `/v1/completions` with `prompt_logprobs`, and its `max_model_len` must cover
-prompt + response + 1.
+prompt + response + 1. Set `SKYRL_TEACHER_SERVER_URL` to keep the endpoint out of Ray job metadata.
+Ray records the driver command line, including any literal `trainer.teacher.server_url=...` override.
 
 ```bash
+SKYRL_TEACHER_SERVER_URL=http://teacher-host:8000 \
 uv run --isolated --extra fsdp -m skyrl.train.entrypoints.main_opd \
   trainer.teacher.backend=vllm \
   trainer.teacher.model=Qwen/Qwen3-32B \
-  trainer.teacher.server_url=http://teacher-host:8000 \
   ...
 ```
 

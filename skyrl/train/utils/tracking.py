@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from loguru import logger
 from omegaconf import DictConfig, OmegaConf
 
-from skyrl.train.config import SkyRLTrainConfig, get_config_as_dict
+from skyrl.train.config import SkyRLTrainConfig, get_sanitized_config_dict
 
 
 # TODO(tgriggs): Test all backends.
@@ -47,15 +47,18 @@ class Tracking:
         if backend == "wandb":
             import wandb
 
-            wandb.init(project=project_name, name=experiment_name, config=get_config_as_dict(config), tags=tags)
+            sanitized_config = get_sanitized_config_dict(config) if config is not None else None
+            wandb.init(project=project_name, name=experiment_name, config=sanitized_config, tags=tags)
             self.logger: Any = wandb
         elif backend == "mlflow":
-            self.logger = _MlflowLoggingAdapter(project_name, experiment_name, config)
+            sanitized_config = get_sanitized_config_dict(config) if config is not None else None
+            self.logger = _MlflowLoggingAdapter(project_name, experiment_name, sanitized_config)
         elif backend == "swanlab":
             import os
 
             import swanlab
 
+            sanitized_config = get_sanitized_config_dict(config) if config is not None else None
             SWANLAB_API_KEY = os.environ.get("SWANLAB_API_KEY", None)
             SWANLAB_LOG_DIR = os.environ.get("SWANLAB_LOG_DIR", "swanlog")
             SWANLAB_MODE = os.environ.get("SWANLAB_MODE", "cloud")
@@ -64,7 +67,7 @@ class Tracking:
             swanlab.init(
                 project=project_name,
                 experiment_name=experiment_name,
-                config=config,
+                config=sanitized_config,
                 logdir=SWANLAB_LOG_DIR,
                 mode=SWANLAB_MODE,
             )

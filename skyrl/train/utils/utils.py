@@ -1208,7 +1208,15 @@ def prepare_runtime_environment(cfg: SkyRLTrainConfig) -> dict[str, str]:
     # SKYRL_WAIT_UNTIL_INFERENCE_SERVER_HEALTHY_TIMEOUT_S for very large models
     # whose weight load exceeds the 600s default) — skyrl.env_vars reads them at
     # import time in every process, so they must ride the runtime env.
-    forwarded = {k: v for k, v in os.environ.items() if k.startswith("SKYRL_") and k not in env_vars}
+    # Exclude sensitive teacher endpoint overrides so Ray JobConfig runtime_env
+    # metadata does not retain endpoint URLs or credentials; main_opd resolves
+    # SKYRL_TEACHER_SERVER_URL into the in-memory config passed to skyrl_entrypoint.
+    excluded_skyrl_vars = {"SKYRL_TEACHER_SERVER_URL"}
+    forwarded = {
+        k: v
+        for k, v in os.environ.items()
+        if k.startswith("SKYRL_") and k not in env_vars and k not in excluded_skyrl_vars
+    }
     if forwarded:
         logger.info(f"Exporting SKYRL_* overrides to ray runtime env: {sorted(forwarded)}")
     env_vars.update(forwarded)
