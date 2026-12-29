@@ -25,6 +25,7 @@ import abc
 import asyncio
 import math
 import random
+import threading
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 import aiohttp
@@ -39,6 +40,29 @@ if TYPE_CHECKING:
     from skyrl.backends.skyrl_train.inference_servers.setup import InferenceServerSetup
 
 _HTTP_RETRY_STATUSES = {408, 409, 425, 429, 500, 502, 503, 504}
+_FOREIGN_CLOSE_TIMEOUT_S: float = 5.0
+
+
+async def _close_session_and_yield(session: aiohttp.ClientSession) -> None:
+    await session.close()
+    await asyncio.sleep(0)
+
+
+def _close_on_stopped_loop(loop: asyncio.AbstractEventLoop, session: aiohttp.ClientSession, timeout: float) -> None:
+    """Drive an idle owner loop in a worker thread so aiohttp can finish transport callbacks."""
+    if loop.is_running() or loop.is_closed() or asyncio.all_tasks(loop):
+        logger.warning("cannot safely restart teacher HTTP session loop, retry aclose() on its owning loop")
+        return
+
+    async def close():
+        async with asyncio.timeout(timeout):
+            await _close_session_and_yield(session)
+
+    coro = close()
+    try:
+        loop.run_until_complete(coro)
+    finally:
+        coro.close()
 
 
 class TeacherLogprobClient(abc.ABC):
@@ -192,6 +216,8 @@ class VLLMTeacherClient(TeacherLogprobClient):
         self._timeout = aiohttp.ClientTimeout(total=request_timeout_s)
         self._max_retries = max(0, max_retries)
         self._sessions: Dict[asyncio.AbstractEventLoop, aiohttp.ClientSession] = {}
+        self._sessions_lock = threading.Lock()
+        self._closing = False
 
     @property
     def model_name(self) -> str:
@@ -201,19 +227,35 @@ class VLLMTeacherClient(TeacherLogprobClient):
     def server_url(self) -> str:
         return self._server_url
 
+    def _pop_session(self, loop: asyncio.AbstractEventLoop, session: aiohttp.ClientSession) -> None:
+        with self._sessions_lock:
+            if self._sessions.get(loop) is session:
+                del self._sessions[loop]
+
     async def _get_session(self) -> aiohttp.ClientSession:
         loop = asyncio.get_running_loop()
-        session = self._sessions.get(loop)
-        if session is None or session.closed:
-            session = aiohttp.ClientSession(timeout=self._timeout, headers=self._headers)
-            self._sessions[loop] = session
-        return session
+        with self._sessions_lock:
+            if self._closing:
+                raise RuntimeError("teacher client is closing")
+            session = self._sessions.get(loop)
+            if session is None or session.closed:
+                connector = aiohttp.TCPConnector(limit=self._max_concurrency, enable_cleanup_closed=True)
+                session = aiohttp.ClientSession(
+                    connector=connector,
+                    timeout=self._timeout,
+                    headers=self._headers,
+                    trust_env=False,
+                )
+                self._sessions[loop] = session
+            return session
 
     async def _post(self, body: Dict[str, Any], *, url: str | None = None) -> Dict[str, Any]:
         """POST ``body`` to the endpoint, retrying transient failures on it with exponential backoff."""
         url = url or self._completions_url
-        session = await self._get_session()
         for attempt in range(self._max_retries + 1):
+            if self._closing:
+                raise RuntimeError("teacher client is closing")
+            session = await self._get_session()
             try:
                 async with session.post(url, json=body, allow_redirects=False) as resp:
                     if 300 <= resp.status < 400:
@@ -226,6 +268,8 @@ class VLLMTeacherClient(TeacherLogprobClient):
                         raise RuntimeError(f"teacher HTTP {resp.status} from {url}: {(await resp.text())[:500]}")
                     return await resp.json()
             except (asyncio.TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientResponseError) as exc:
+                if self._closing:
+                    raise RuntimeError("teacher client is closing") from None
                 if attempt >= self._max_retries:
                     raise RuntimeError(
                         f"teacher request to {url} failed after {attempt + 1} attempt(s): {exc}"
@@ -275,11 +319,42 @@ class VLLMTeacherClient(TeacherLogprobClient):
         tail = list(prompt_logprobs)[-len(response_ids) :]
         return [_vllm_prompt_logprob(entry, token_id) for entry, token_id in zip(tail, response_ids)]
 
-    async def aclose(self) -> None:
-        sessions, self._sessions = list(self._sessions.values()), {}
-        for session in sessions:
-            if not session.closed:
-                await session.close()
+    async def aclose(self, *, foreign_close_timeout_s: Optional[float] = None) -> None:
+        """Close sessions on their owning loops. Call before stopping any of those loops."""
+        current_loop = asyncio.get_running_loop()
+        timeout = _FOREIGN_CLOSE_TIMEOUT_S if foreign_close_timeout_s is None else foreign_close_timeout_s
+        with self._sessions_lock:
+            self._closing = True
+            entries = list(self._sessions.items())
+        for loop, session in entries:
+            try:
+                if session.closed:
+                    continue
+                if loop is current_loop:
+                    await _close_session_and_yield(session)
+                elif loop.is_closed():
+                    logger.warning(
+                        "cannot close teacher HTTP session on already-closed loop, call aclose() before shutdown"
+                    )
+                elif not loop.is_running():
+                    logger.warning("teacher HTTP session loop is stopped, attempting cleanup on its owning loop")
+                    await asyncio.to_thread(_close_on_stopped_loop, loop, session, timeout)
+                else:
+                    coro = _close_session_and_yield(session)
+                    try:
+                        future = asyncio.run_coroutine_threadsafe(coro, loop)
+                    except Exception:
+                        coro.close()
+                        raise
+                    await asyncio.wait_for(asyncio.wrap_future(future), timeout=timeout)
+            except asyncio.TimeoutError:
+                logger.warning(f"timed out after {timeout:.1f}s closing teacher HTTP session")
+            except Exception as exc:
+                logger.warning(f"failed to close teacher HTTP session: {type(exc).__name__}")
+            finally:
+                # Keep failed or interrupted closes available for a retry on the owner loop.
+                if session.closed:
+                    self._pop_session(loop, session)
 
 
 class SkyRLTeacherClient(TeacherLogprobClient):
