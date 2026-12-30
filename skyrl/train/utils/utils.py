@@ -3,9 +3,12 @@ import ipaddress
 import logging
 import math
 import os
+import re
 import socket
+import subprocess
 import sys
 import time
+from collections import Counter
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime
@@ -1426,17 +1429,48 @@ def get_ray_pg_ready_with_timeout(pg: PlacementGroup, timeout: int = 60):
             )
 
 
+def _parse_pci_bus_id(bus_id: str) -> tuple[int, int, int, int]:
+    match = re.fullmatch(r"([0-9a-f]{4}(?:[0-9a-f]{4})?):([0-9a-f]{2}):([01][0-9a-f])\.([0-7])", bus_id, re.I)
+    if not match:
+        raise ValueError(f"Invalid PCI bus ID {bus_id!r}")
+    domain, bus, device, function = match.groups()
+    return int(domain, 16), int(bus, 16), int(device, 16), int(function, 16)
+
+
+def _physical_gpu_sort_key(gpu_id) -> tuple[tuple[int, int, int, int], str] | None:
+    try:
+        if torch.cuda.is_available() and torch.cuda.device_count() == 1:
+            props = torch.cuda.get_device_properties(0)
+            pci = (props.pci_domain_id, props.pci_bus_id, props.pci_device_id, 0)
+            if all(isinstance(x, int) for x in pci) and any(pci):
+                return pci, str(gpu_id)
+    except (AttributeError, RuntimeError):
+        pass
+
+    # nvidia-smi ignores CUDA_VISIBLE_DEVICES. Always select the assigned device explicitly.
+    try:
+        cmd = ["nvidia-smi", "--query-gpu=pci.bus_id", "--format=csv,noheader", f"--id={gpu_id}"]
+        bus_id = subprocess.check_output(cmd, text=True, timeout=10).splitlines()[0].strip()
+        return _parse_pci_bus_id(bus_id), str(gpu_id)
+    except (OSError, subprocess.SubprocessError, IndexError, ValueError):
+        return None
+
+
 @ray.remote(num_gpus=1)
 class InfoActor:
     def get_gpu_id(self):
         return ray.get_gpu_ids()[0]
+
+    def get_gpu_info(self):
+        gpu_id = self.get_gpu_id()
+        return gpu_id, _physical_gpu_sort_key(gpu_id)
 
 
 def _probe_bundle_placement(pg):
     """Probe every bundle in a placement group to get (bundle_idx, node_id, gpu_id) tuples.
 
     Spawns a lightweight InfoActor per bundle to discover physical GPU assignments,
-    then returns the tuples sorted by (node_id, gpu_id) for deterministic ordering.
+    then returns the tuples sorted by node and physical PCI order for deterministic ordering.
     """
     pg_data = placement_group_table(pg)
     num_bundles = len(pg_data["bundles"])
@@ -1456,12 +1490,19 @@ def _probe_bundle_placement(pg):
             ).remote()
         )
 
-    gpu_ids = ray.get([actor.get_gpu_id.remote() for actor in info_actors])
+    gpu_infos = ray.get([actor.get_gpu_info.remote() for actor in info_actors])
     for actor in info_actors:
         ray.kill(actor)
 
-    bundle_infos = [(i, bundle_to_node_ids[i], gpu_ids[i]) for i in range(num_bundles)]
-    return sorted(bundle_infos, key=lambda x: (x[1], x[2]))
+    counts = Counter(bundle_to_node_ids[i] for i in range(num_bundles))
+    bundle_infos = []
+    for i, (gpu_id, key) in enumerate(gpu_infos):
+        node = bundle_to_node_ids[i]
+        if key is None and counts[node] > 1:
+            raise RuntimeError(f"Cannot resolve physical PCI bus ID for GPU {gpu_id} on multi-GPU node {node}")
+        bundle_infos.append((i, node, gpu_id, key or ((0, 0, 0, 0), str(gpu_id))))
+    bundle_infos.sort(key=lambda x: (x[1], x[3]))
+    return [(i, node, gpu_id) for i, node, gpu_id, _ in bundle_infos]
 
 
 class ResolvedPlacementGroup:
@@ -1469,13 +1510,13 @@ class ResolvedPlacementGroup:
 
     Ray placement groups don't guarantee bundle ordering (bundles on the same node
     may not have consecutive indices). This wrapper probes the PG once on first access
-    and caches the full (bundle_idx, node_id, gpu_id) mapping sorted by (node_id, gpu_id).
+    and caches the full (bundle_idx, node_id, gpu_id) mapping sorted by node and physical PCI order.
 
     All attributes are lazy and computed on first access.
     Use ``.pg`` to access the underlying Ray PlacementGroup for Ray APIs.
 
     Attributes:
-        reordered_bundle_indices: Raw bundle indices sorted by (node_id, gpu_id).
+        reordered_bundle_indices: Raw bundle indices sorted by node and physical PCI order.
         bundle_node_ids: Node ID for each reordered bundle index.
         bundle_gpu_ids: Physical GPU ID for each reordered bundle index.
         num_nodes: Number of distinct nodes in the placement group.
