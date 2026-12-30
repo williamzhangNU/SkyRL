@@ -35,6 +35,9 @@ from skyrl.backends.skyrl_train.distributed.fsdp_utils import (
     offload_fsdp2_model_to_cpu,
     offload_fsdp_optimizer,
 )
+from skyrl.backends.skyrl_train.distributed.nccl_canary import (
+    verify_collective_rank_order,
+)
 from skyrl.backends.skyrl_train.distributed.strategy import DistributedStrategy
 from skyrl.backends.skyrl_train.distributed.utils import ModelOrModelOptimPair
 from skyrl.backends.skyrl_train.utils.io import io
@@ -116,6 +119,12 @@ class FSDPStrategy(DistributedStrategy):
         self.world_size = dist.get_world_size()
 
         self.device_mesh = create_device_mesh(world_size=self.world_size, fsdp_size=self.fsdp_config.fsdp_size)
+        groups = dict.fromkeys(self.device_mesh.get_all_groups())
+        if self.world_size > 1 and not any(dist.get_world_size(g) == self.world_size for g in groups):
+            groups[dist.group.WORLD] = None
+        for group in groups:
+            if dist.get_world_size(group) > 1:
+                verify_collective_rank_order(group)
 
     def offload_to_cpu(self, model, optimizer, offload_optimizer=True, offload_model=True):
         """
