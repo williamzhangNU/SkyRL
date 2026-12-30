@@ -1431,7 +1431,7 @@ def _parse_pci_bus_id(bus_id: str) -> tuple[int, int, int, int]:
 
 def _physical_gpu_sort_key(gpu_id) -> tuple[tuple[int, int, int, int], str] | None:
     try:
-        if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+        if torch.cuda.is_available() and torch.cuda.device_count() == 1:
             props = torch.cuda.get_device_properties(0)
             pci = (props.pci_domain_id, props.pci_bus_id, props.pci_device_id, 0)
             if all(isinstance(x, int) for x in pci) and any(pci):

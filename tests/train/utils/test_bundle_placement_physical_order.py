@@ -107,3 +107,35 @@ def test_probe_bundle_placement_mig_deterministic_across_permutations(probe):
             "MIG-z",
             "GPU-a",
         ]
+
+
+def test_physical_gpu_sort_key_uses_cuda_only_when_single_device_visible(monkeypatch):
+    path = Path(__file__).resolve().parents[3] / "skyrl/train/utils/utils.py"
+    names = {"_parse_pci_bus_id", "_physical_gpu_sort_key"}
+    nodes = [
+        n for n in ast.parse(path.read_text()).body if getattr(n, "name", "") in names
+    ]
+    scope = dict(torch=torch, re=re, subprocess=subprocess)
+    exec(compile(ast.Module(nodes, []), str(path), "exec"), scope)
+    sort_key = scope["_physical_gpu_sort_key"]
+
+    props = SimpleNamespace(pci_domain_id=0, pci_bus_id=0x8D, pci_device_id=0)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: props)
+
+    # Single visible GPU: fast-path via torch.cuda without invoking nvidia-smi.
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    smi_calls = []
+    monkeypatch.setattr(
+        subprocess,
+        "check_output",
+        lambda cmd, **kw: (smi_calls.append(cmd), "0000:99:00.0\n")[1],
+    )
+    assert sort_key("GPU-x") == ((0, 0x8D, 0, 0), "GPU-x")
+    assert smi_calls == []
+
+    # Multiple visible GPUs (e.g. RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1):
+    # must NOT hardcode device 0; must fall through to nvidia-smi --id=<gpu_id>.
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    assert sort_key("GPU-y") == ((0, 0x99, 0, 0), "GPU-y")
+    assert len(smi_calls) == 1 and smi_calls[0][-1] == "--id=GPU-y"

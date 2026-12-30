@@ -17,9 +17,14 @@ def verify_collective_rank_order(group=None) -> None:
         return
     rank = dist.get_rank(group)
     backend = dist.get_backend(group)
+    use_cuda = "nccl" in str(backend).lower()
+    if use_cuda and not torch.cuda.is_available():
+        raise RuntimeError(
+            f"NCCL backend {backend!r} configured without an available CUDA device."
+        )
     device = (
         torch.device("cuda", torch.cuda.current_device())
-        if backend == "nccl"
+        if use_cuda
         else torch.device("cpu")
     )
     gather = getattr(dist, "all_gather_single", dist.all_gather_into_tensor)

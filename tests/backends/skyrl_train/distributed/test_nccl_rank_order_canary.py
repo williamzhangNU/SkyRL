@@ -97,6 +97,32 @@ def test_canary_catches_reduce_scatter_small_chunk_swap_only(monkeypatch):
     _inject(monkeypatch, "reduce_scatter")
 
 
+def test_canary_selects_cuda_on_hybrid_nccl_backend(monkeypatch):
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(dist, "get_backend", lambda group: "cpu:gloo,cuda:nccl")
+
+    # Fail closed if composite NCCL backend is configured without CUDA available.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="CUDA"):
+        _verify()
+
+    # Select CUDA device (never CPU gloo) on hybrid "cpu:gloo,cuda:nccl" backend.
+    seen_devices = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+
+    def capture_arange(*args, **kwargs):
+        seen_devices.append(kwargs.get("device"))
+        raise StopIteration("device-checked")
+
+    monkeypatch.setattr(torch, "arange", capture_arange)
+    with pytest.raises(StopIteration, match="device-checked"):
+        _verify()
+    assert seen_devices == [torch.device("cuda", 2)]
+
+
 DISTRIBUTED = (
     Path(__file__).resolve().parents[4] / "skyrl/backends/skyrl_train/distributed"
 )
